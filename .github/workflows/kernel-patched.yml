@@ -882,9 +882,15 @@ jobs:
           # so the comparison needs the flags half as well as the release.
           kernel_magic=$(modinfo -F vermagic "$(find . -path ./Documentation -prune -o -name '*.ko' -print | head -1)" 2>/dev/null || true)
           echo "kernel vermagic: ${kernel_magic:-unknown}"
+          # The same flags with the stock release, so a module the phone cannot load
+          # today is not counted against this build.
+          kernel_flags="${kernel_magic#"${kernel_magic%% *}"}"
+          stock_magic="${STOCK_RELEASE}${kernel_flags}"
+          echo "stock vermagic:  ${stock_magic}"
           python3 "$KERNEL_REPO/kmi-check.py" modules \
             --ko-dir "$WORK/modules" \
             --kernel-vermagic "$kernel_magic" \
+            --stock-vermagic "$stock_magic" \
             --symvers Module.symvers \
             --system-map System.map \
             --release "$(cat include/config/kernel.release)" \
