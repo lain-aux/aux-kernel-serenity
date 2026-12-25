@@ -103,9 +103,27 @@ def parse_stg(path):
     return symbols
 
 
-def compare(reference, built, label, out):
+def parse_system_map(path):
+    """System.map lines look like: ffff8000... T __ksymtab_foo. A symbol with a
+    __ksymtab_ entry is exported even when genksyms could not version it."""
+    exported = set()
+    if not path:
+        return exported
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            parts = line.split()
+            if len(parts) >= 3 and parts[2].startswith("__ksymtab_"):
+                exported.add(parts[2][len("__ksymtab_"):])
+    return exported
+
+
+def compare(reference, built, label, out, exported=None):
     """reference: name -> crc, built: name -> (crc, module)."""
     missing = [n for n in reference if n not in built]
+    unversioned = []
+    if exported:
+        unversioned = [n for n in missing if n in exported]
+        missing = [n for n in missing if n not in exported]
     mismatched = [
         (n, reference[n], built[n][0])
         for n in reference
@@ -117,9 +135,17 @@ def compare(reference, built, label, out):
     out(f"  symbols in reference : {len(reference)}")
     out(f"  matched in this build: {len(reference) - len(missing) - len(mismatched)}")
     out(f"  missing from build   : {len(missing)}")
+    if unversioned:
+        out(f"  exported but no crc  : {len(unversioned)} (genksyms could not version them)")
     out(f"  crc mismatch         : {len(mismatched)}")
     out(f"  new in this build    : {len(extra)} (informational)")
 
+    if unversioned:
+        out("\nEXPORTED BUT UNVERSIONED (in __ksymtab, no crc in Module.symvers, informational):")
+        for name in sorted(unversioned)[:40]:
+            out(f"  {name}")
+        if len(unversioned) > 40:
+            out(f"  ... and {len(unversioned) - 40} more")
     if missing:
         out("\nMISSING (the build does not export these at all):")
         for name in sorted(missing)[:200]:
@@ -213,7 +239,7 @@ def vermagic(ko):
     return out
 
 
-def check_modules(ko_dir, built, release, out):
+def check_modules(ko_dir, built, release, out, exported=None):
     kos = []
     for root, _dirs, files in os.walk(ko_dir):
         for name in sorted(files):
@@ -262,10 +288,10 @@ def check_modules(ko_dir, built, release, out):
 
     out("\nsymbols imported by the vendor modules: %d" % len(imported))
     absolute_missing, absolute_bad = compare(
-        absolute_ref, built, "vendor modules, crc read as absolute", out
+        absolute_ref, built, "vendor modules, crc read as absolute", out, exported
     )
     relative_missing, relative_bad = compare(
-        relative_ref, built, "vendor modules, crc read as relative (CONFIG_MODULE_REL_CRCS)", out
+        relative_ref, built, "vendor modules, crc read as relative (CONFIG_MODULE_REL_CRCS)", out, exported
     )
 
     if len(relative_bad) < len(absolute_bad):
@@ -283,6 +309,7 @@ def main():
     stg.add_argument("--stg", required=True)
     stg.add_argument("--symvers", required=True)
     stg.add_argument("--report")
+    stg.add_argument("--system-map", default="")
     stg.add_argument("--gate", action="store_true")
 
     mods = sub.add_parser("modules", help="compare against the phone's vendor modules")
@@ -290,6 +317,7 @@ def main():
     mods.add_argument("--symvers", required=True)
     mods.add_argument("--release", default="")
     mods.add_argument("--report")
+    mods.add_argument("--system-map", default="")
     mods.add_argument("--gate", action="store_true")
 
     args = ap.parse_args()
@@ -300,18 +328,26 @@ def main():
         print(text)
         lines.append(text)
 
+    if not os.path.exists(args.symvers):
+        sys.exit(
+            f"{args.symvers} is missing. Building Image alone does not write Module.symvers; "
+            "the build has to include modules for the crc table to exist."
+        )
     built = parse_symvers(args.symvers)
     if not built:
         sys.exit(f"{args.symvers} has no exported symbols: the build did not produce a vmlinux")
+    exported = parse_system_map(args.system_map)
+    if exported:
+        out(f"System.map lists {len(exported)} exported symbols")
     out(f"this build exports {len(built)} symbols")
 
     if args.mode == "stg":
         reference = parse_stg(args.stg)
         if not reference:
             sys.exit(f"{args.stg} has no elf_symbol entries: wrong file?")
-        missing, mismatched = compare(reference, built, f"GKI ABI definition {args.stg}", out)
+        missing, mismatched = compare(reference, built, f"GKI ABI definition {args.stg}", out, exported)
     else:
-        missing, mismatched = check_modules(args.ko_dir, built, args.release, out)
+        missing, mismatched = check_modules(args.ko_dir, built, args.release, out, exported)
 
     if args.report:
         with open(args.report, "w", encoding="utf-8") as fh:

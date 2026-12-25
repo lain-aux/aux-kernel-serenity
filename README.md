@@ -33,11 +33,16 @@ the module list the kernel has to satisfy are all read from the phone's own file
    disagree, the run stops and says so.
 6. **Configures** `arch/arm64/configs/gki_defconfig` in place with
    `gki-fragment.conf`, as the guide requires, then re-checks the built `.config`
-   and fails if kconfig dropped anything that was asked for.
-7. **Builds** `Image` with clang and lld.
+   and fails if kconfig dropped anything that was asked for, or if the build is not
+   a 4K-page kernel like the phone's (page size changes struct layouts).
+7. **Builds** `Image` with clang and lld, plus modules: `Module.symvers`, the crc
+   table the KMI check compares against, is only written when modules are built.
 8. **Checks the KMI** twice: against the branch's own `gki/aarch64/abi.stg`, and
    against the phone's own modules, whose `__versions` and vermagic are compared
    with the build. The second check is the one that decides whether it boots.
+   A symbol that is exported but that genksyms could not version is reported and
+   not gated on: it has a `__ksymtab_` entry in `System.map`, so the kernel still
+   exports it.
 9. **Repacks** the stock boot image with magiskboot, then unpacks its own output
    and compares the kernel byte for byte with the build before uploading it.
 10. **Uploads** the kernel, the boot image and every report, and puts the sha256s,
