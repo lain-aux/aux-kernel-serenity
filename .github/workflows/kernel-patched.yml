@@ -1,13 +1,14 @@
 name: Patched GKI kernel and repacked boot
 
 # Builds a GKI kernel for the phone with the options Droidspaces needs plus NT Sync,
-# checks that the KMI is still intact, and repacks the phone's stock boot image.
+# checks that its ABI still satisfies the phone's own vendor modules, and repacks the
+# phone's stock boot image with it.
 #
-# The kernel source is pinned to one commit and the run fails if the checkout does
-# not match. The stock boot image, vendor_boot and vendor_dlkm come out of the
-# official firmware package for the phone's own build, so the version string, the
-# vermagic and the KMI reference are all the phone's own rather than a guess.
-# See README.md.
+# The kernel source is pinned to one commit, and the base configuration is the one
+# embedded in the phone's own kernel, so the build starts from the same config the
+# phone was built with instead of Google's generic one. Everything that decides
+# whether it boots - release string, vermagic, exported symbols, their crcs - comes
+# from the phone's own files. See README.md.
 
 on:
   workflow_dispatch:
@@ -31,24 +32,20 @@ on:
         description: Optional override for vendor_boot, instead of taking it from the firmware
         default: ""
       kernel_only:
-        description: Build the kernel and check the KMI with no boot image and no firmware download
+        description: Build the kernel and check the ABI with no boot image and no firmware download
         type: boolean
         default: false
       enable_ntsync:
         description: Add CONFIG_NTSYNC (NT sync primitives for Wine and Proton in containers)
         type: boolean
         default: true
-      debug_info:
-        description: Keep DWARF and BTF debug info (much slower, much larger kernel)
-        type: boolean
-        default: false
 
 permissions:
   contents: read
 
 jobs:
   kernel:
-    name: Build, check the KMI, repack
+    name: Build, check the ABI, repack
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
@@ -60,9 +57,8 @@ jobs:
       VENDOR_BOOT_URL: ${{ inputs.vendor_boot_url }}
       KERNEL_ONLY: ${{ inputs.kernel_only }}
       ENABLE_NTSYNC: ${{ inputs.enable_ntsync }}
-      DEBUG_INFO: ${{ inputs.debug_info }}
       WORK: ${{ github.workspace }}/work
-      SRC: ${{ github.workspace }}/kernel-src
+      SRC: ${{ github.workspace }}-src
       KERNEL_REPO: ${{ github.workspace }}
 
     steps:
@@ -89,7 +85,6 @@ jobs:
             echo "boot_image_url: ${BOOT_URL:-<from firmware>}"
             echo "vendor_boot_url: ${VENDOR_BOOT_URL:-<from firmware>}"
             echo "enable_ntsync: $ENABLE_NTSYNC"
-            echo "debug_info: $DEBUG_INFO"
             echo "runner: $RUNNER_NAME, $(nproc) cpus"
           } > "$WORK/run-info.txt"
           cat "$WORK/run-info.txt"
@@ -100,10 +95,12 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             clang lld llvm libelf-dev libssl-dev bc bison flex cpio kmod rsync patch \
-            zstd lz4 dwarves python3 unzip curl ca-certificates file e2fsprogs xxd
+            zstd lz4 dwarves python3 unzip curl ca-certificates file e2fsprogs xxd \
+            bindgen libclang-dev
           sudo apt-get install -y --no-install-recommends android-sdk-libsparse-utils || \
             echo "::warning::simg2img not available; a sparse super image would be skipped"
           clang --version | head -2
+          bindgen --version || echo "::warning::no bindgen: kconfig will drop CONFIG_RUST"
           if command -v ld.lld >/dev/null; then
             echo "LLVM=1" >> "$GITHUB_ENV"
           elif command -v ld.lld-18 >/dev/null; then
@@ -123,6 +120,10 @@ jobs:
           chmod +x magiskboot/libmagiskboot.so
           rm -f magisk.apk
           echo "MAGISKBOOT=$WORK/magiskboot/libmagiskboot.so" >> "$GITHUB_ENV"
+
+      # CONFIG_RUST is in the phone's kernel, and its rust binder hooks are part of
+      # the exported symbol set, so the toolchain has to be there or kconfig drops it.
+      - uses: dtolnay/rust-toolchain@stable
 
       - name: Fetch the pinned GKI commit
         run: |
@@ -160,20 +161,6 @@ jobs:
             echo "source_subject: $subject"
             echo "tree_version: $tree_release"
           } >> "$WORK/run-info.txt"
-
-      - name: Apply the kABI patch
-        run: |
-          set -euo pipefail
-          patch_file="$KERNEL_REPO/patches/001.GKI-6.12-or-above-fix_sysvipc_kabi.patch"
-          cd "$SRC"
-          # The patch is written against 6.12 and later; line numbers drift between
-          # branches, so an offset is fine and a rejected hunk is not.
-          patch -p1 --batch --forward < "$patch_file" || echo "::warning::patch exited non-zero; the checks below decide"
-          grep -q '__kabi_ignored_0' include/linux/sched.h \
-            || { echo "::error::the kABI patch did not land in struct task_struct"; exit 1; }
-          grep -q '// struct sysv_sem' include/linux/sched.h \
-            || { echo "::error::the kABI patch did not move sysvsem out of its old place"; exit 1; }
-          echo "kABI patch applied: SYSVIPC can be enabled without moving struct task_struct"
 
       - name: Stock boot image from the firmware
         if: env.BOOT_URL == ''
@@ -216,7 +203,7 @@ jobs:
             ls -l vendor-boot.img
           fi
 
-      - name: Read the kernel release out of the stock boot image
+      - name: Read the release and the config out of the stock kernel
         if: env.KERNEL_ONLY != 'true'
         run: |
           set -euo pipefail
@@ -246,16 +233,49 @@ jobs:
             echo "# CONFIG_LOCALVERSION_AUTO is not set"
           } > "$WORK/boot-version.conf"
           cat "$WORK/boot-version.conf"
+
+          # The phone's kernel carries its own config (CONFIG_IKCONFIG=y). Building
+          # from it, rather than from Google's generic defconfig, is the only way the
+          # exported symbol set and the crcs can line up with the modules on the phone.
+          if [ -x "$SRC/scripts/extract-ikconfig" ] && \
+             "$SRC/scripts/extract-ikconfig" kernel > "$WORK/stock-config" 2>/dev/null && \
+             [ -s "$WORK/stock-config" ]; then
+            echo "extracted the phone's own config: $(wc -l < "$WORK/stock-config") lines"
+            grep -q '^CONFIG_SYSVIPC=y' "$WORK/stock-config" \
+              && echo "SKIP_KABI_PATCH=true" >> "$GITHUB_ENV" \
+              && echo "the phone's config already has CONFIG_SYSVIPC, so the kABI patch is not needed"
+          else
+            echo "::warning::the stock kernel has no embedded config; falling back to gki_defconfig"
+            rm -f "$WORK/stock-config"
+          fi
           {
             echo "stock_release: $stock_release"
             echo "localversion_set: \"$suffix\""
+            echo "base_config: $([ -f "$WORK/stock-config" ] && echo 'the phone kernel config' || echo gki_defconfig)"
+            echo "kabi_patch: $([ -f "$WORK/stock-config" ] && grep -q '^CONFIG_SYSVIPC=y' "$WORK/stock-config" && echo 'not applied (SYSVIPC already on)' || echo applied)"
           } >> "$WORK/run-info.txt"
+
+      - name: Apply the kABI patch
+        # Only for the fallback path: a gki_defconfig base has SYSVIPC off, and turning
+        # it on unpatched moves struct task_struct. With the phone's own config it is
+        # already on, and the patch would move the struct away from the phone's layout.
+        if: env.SKIP_KABI_PATCH != 'true'
+        run: |
+          set -euo pipefail
+          patch_file="$KERNEL_REPO/patches/001.GKI-6.12-or-above-fix_sysvipc_kabi.patch"
+          cd "$SRC"
+          patch -p1 --batch --forward < "$patch_file" \
+            || echo "::warning::patch exited non-zero; the checks below decide"
+          grep -q '__kabi_ignored_0' include/linux/sched.h \
+            || { echo "::error::the kABI patch did not land in struct task_struct"; exit 1; }
+          grep -q '// struct sysv_sem' include/linux/sched.h \
+            || { echo "::error::the kABI patch did not move sysvsem out of its old place"; exit 1; }
+          echo "kABI patch applied: SYSVIPC can be enabled without moving struct task_struct"
 
       - name: Configure
         run: |
           set -euo pipefail
           cd "$SRC"
-          cp arch/arm64/configs/gki_defconfig "$WORK/gki_defconfig.orig"
           fragments=("$KERNEL_REPO/gki-fragment.conf")
           if [ "$ENABLE_NTSYNC" != "true" ]; then
             grep -v '^CONFIG_NTSYNC=' "$KERNEL_REPO/gki-fragment.conf" > "$WORK/fragment.conf"
@@ -264,33 +284,25 @@ jobs:
           if [ -f "$WORK/boot-version.conf" ]; then
             fragments+=("$WORK/boot-version.conf")
           fi
-          # Build-only knobs: none of these move the ABI. They keep a first run
-          # inside the runner's time and disk; debug_info: true turns the last two
-          # back on.
-          cat > "$WORK/build-knobs.conf" <<'EOF'
-          # CONFIG_RUST is not set
-          # CONFIG_KASAN is not set
-          # CONFIG_KASAN_HW_TAGS is not set
-          EOF
-          if [ "$DEBUG_INFO" != "true" ]; then
-            cat >> "$WORK/build-knobs.conf" <<'EOF'
-          CONFIG_DEBUG_INFO_NONE=y
-          # CONFIG_DEBUG_INFO_BTF is not set
-          EOF
-          fi
-          fragments+=("$WORK/build-knobs.conf")
-
           fragment_args=()
           for fragment in "${fragments[@]}"; do fragment_args+=(--fragment "$fragment"); done
 
-          echo "--- applying the Droidspaces option list"
-          python3 "$KERNEL_REPO/apply-config.py" \
-            --defconfig arch/arm64/configs/gki_defconfig "${fragment_args[@]}"
-          diff -u "$WORK/gki_defconfig.orig" arch/arm64/configs/gki_defconfig > "$WORK/config.diff" || true
-          cat "$WORK/config.diff"
+          if [ -f "$WORK/stock-config" ]; then
+            cp "$WORK/stock-config" .config
+            echo "--- base: the phone's own kernel config"
+          else
+            cp arch/arm64/configs/gki_defconfig .config
+            echo "--- base: gki_defconfig"
+          fi
+          cp .config "$WORK/base.config"
 
-          make ARCH=arm64 LLVM="$LLVM" gki_defconfig
+          echo "--- applying the Droidspaces option list"
+          python3 "$KERNEL_REPO/apply-config.py" --defconfig .config "${fragment_args[@]}"
           make ARCH=arm64 LLVM="$LLVM" olddefconfig
+
+          echo "--- what kconfig did with the base config"
+          diff -u "$WORK/base.config" .config > "$WORK/config.diff" || true
+          sed -n '1,80p' "$WORK/config.diff"
 
           echo "--- checking the built .config kept what was asked for"
           python3 "$KERNEL_REPO/apply-config.py" --verify .config "${fragment_args[@]}" \
@@ -299,14 +311,19 @@ jobs:
           # and page size changes struct layouts, so the wrong one is an ABI break.
           grep -qx 'CONFIG_ARM64_4K_PAGES=y' .config \
             || { echo "::error::this build is not a 4K-page kernel; the phone's is"; exit 1; }
+          for opt in CONFIG_RUST CONFIG_DEBUG_INFO_BTF CONFIG_SCHED_CLASS_EXT; do
+            if grep -qx "$opt=y" "$WORK/base.config" && ! grep -qx "$opt=y" .config; then
+              echo "::error::$opt was on in the base config and kconfig dropped it; the exported symbol set would change"
+              exit 1
+            fi
+          done
 
       - name: Build the kernel
         run: |
           set -euo pipefail
           cd "$SRC"
-          # Modules are built for one reason: Module.symvers, the crc table the KMI
-          # check compares against, is only written when modules are built. The Image
-          # itself is unchanged by this.
+          # Modules are built for one reason: Module.symvers, the crc table the ABI
+          # check compares against, is only written when modules are built.
           make ARCH=arm64 LLVM="$LLVM" -j"$(nproc)" Image modules
           ls -l arch/arm64/boot/Image
           built_release=$(cat include/config/kernel.release)
@@ -323,7 +340,12 @@ jobs:
             echo "image_bytes: $(stat -c %s "$WORK/Image")"
           } >> "$WORK/run-info.txt"
 
-      - name: KMI check against the branch's own ABI definition
+      - name: ABI check against Google's GKI definition, for the record
+        # Informational only. The reference is Google's build with Google's defconfig,
+        # which leaves SYSVIPC, IPC_NS and PID_NS off; the phone's kernel has them on,
+        # so a divergence here is expected and is not evidence of a broken build. The
+        # gate is the check against the phone's own modules, below.
+        continue-on-error: true
         run: |
           set -euo pipefail
           cd "$SRC"
@@ -331,8 +353,7 @@ jobs:
             --stg gki/aarch64/abi.stg \
             --symvers Module.symvers \
             --system-map System.map \
-            --report "$WORK/kmi-report.txt" \
-            --gate | tee "$WORK/kmi-stg.txt"
+            --report "$WORK/kmi-report.txt" | tee "$WORK/kmi-stg.txt"
 
       - name: Collect the phone's own vendor modules
         if: env.KERNEL_ONLY != 'true'
@@ -368,7 +389,7 @@ jobs:
               find dlkm -name '*.ko' -exec cp --parents {} modules/ \;
               echo "modules after vendor_dlkm: $(find modules -name '*.ko' | wc -l)"
             else
-              echo "::warning::vendor_dlkm could not be pulled out of super.img; the vendor check covers vendor_boot only"
+              echo "::warning::vendor_dlkm could not be pulled out of super.img; the check covers vendor_boot only"
             fi
           fi
           count=$(find modules -name '*.ko' | wc -l)
@@ -378,7 +399,8 @@ jobs:
             echo "::warning::no .ko files found in the firmware images; the vendor check is skipped"
           fi
 
-      - name: KMI check against the phone's own vendor modules
+      - name: ABI check against the phone's own vendor modules
+        # This is the gate. If these modules cannot load, the phone does not boot.
         if: env.KERNEL_ONLY != 'true'
         run: |
           set -euo pipefail
@@ -433,30 +455,30 @@ jobs:
               cat "$WORK/SHA256SUMS"
               echo '```'
             fi
-            if [ -f "$WORK/kmi-report.txt" ]; then
-              echo
-              echo "### KMI against gki/aarch64/abi.stg"
-              echo '```'
-              sed -n '1,40p' "$WORK/kmi-report.txt"
-              echo '```'
-            fi
             if [ -f "$WORK/kmi-vendor-report.txt" ]; then
               echo
-              echo "### KMI against the phone's own vendor modules"
+              echo "### ABI against the phone's own vendor modules (the gate)"
               echo '```'
               sed -n '1,60p' "$WORK/kmi-vendor-report.txt"
+              echo '```'
+            fi
+            if [ -f "$WORK/kmi-report.txt" ]; then
+              echo
+              echo "### ABI against Google's GKI definition (informational)"
+              echo '```'
+              sed -n '1,20p' "$WORK/kmi-report.txt"
+              echo '```'
+            fi
+            if [ -f "$WORK/config.diff" ]; then
+              echo
+              echo "### what kconfig did with the base config"
+              echo '```diff'
+              sed -n '1,120p' "$WORK/config.diff"
               echo '```'
             fi
             if [ -f "$WORK/boot.img" ] || [ -f "$WORK/Image" ]; then
               echo
               echo "If an artifact upload failed, it was the account's Actions storage quota, not the build: the sha256s above are the result."
-            fi
-            if [ -f "$WORK/config.diff" ]; then
-              echo
-              echo "### gki_defconfig changes"
-              echo '```diff'
-              cat "$WORK/config.diff"
-              echo '```'
             fi
           } >> "$GITHUB_STEP_SUMMARY"
 

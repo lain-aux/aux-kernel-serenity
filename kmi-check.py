@@ -117,13 +117,17 @@ def parse_system_map(path):
     return exported
 
 
-def compare(reference, built, label, out, exported=None):
+def compare(reference, built, label, out, exported=None, provided=None):
     """reference: name -> crc, built: name -> (crc, module)."""
     missing = [n for n in reference if n not in built]
     unversioned = []
     if exported:
         unversioned = [n for n in missing if n in exported]
         missing = [n for n in missing if n not in exported]
+    from_modules = []
+    if provided:
+        from_modules = [n for n in missing if n in provided]
+        missing = [n for n in missing if n not in provided]
     mismatched = [
         (n, reference[n], built[n][0])
         for n in reference
@@ -137,6 +141,8 @@ def compare(reference, built, label, out, exported=None):
     out(f"  missing from build   : {len(missing)}")
     if unversioned:
         out(f"  exported but no crc  : {len(unversioned)} (genksyms could not version them)")
+    if from_modules:
+        out(f"  exported by a module : {len(from_modules)} (another .ko on the phone provides these)")
     out(f"  crc mismatch         : {len(mismatched)}")
     out(f"  new in this build    : {len(extra)} (informational)")
 
@@ -239,6 +245,24 @@ def vermagic(ko):
     return out
 
 
+def module_exports(ko):
+    """The names a module exports live in its __ksymtab_strings section."""
+    try:
+        out = subprocess.run(
+            ["readelf", "-p", "__ksymtab_strings", ko], capture_output=True, text=True
+        ).stdout
+    except FileNotFoundError:
+        return set()
+    names = set()
+    for line in out.splitlines():
+        if "]" not in line:
+            continue
+        name = line.split("]", 1)[1].strip()
+        if name:
+            names.add(name)
+    return names
+
+
 def check_modules(ko_dir, built, release, out, exported=None):
     kos = []
     for root, _dirs, files in os.walk(ko_dir):
@@ -271,7 +295,9 @@ def check_modules(ko_dir, built, release, out, exported=None):
         out(f"\nvermagic: every module matches the kernel release {release or '(not given)'}")
 
     imported = {}
+    provided = set()
     for index, ko in enumerate(kos):
+        provided |= module_exports(ko)
         entries = read_versions(ko, "/tmp", index)
         if entries is None:
             out(f"  {os.path.basename(ko)}: no __versions section (built without MODVERSIONS?)")
@@ -287,11 +313,12 @@ def check_modules(ko_dir, built, release, out, exported=None):
     relative_ref = {name: values[0][1] for name, values in imported.items()}
 
     out("\nsymbols imported by the vendor modules: %d" % len(imported))
+    out("symbols exported by the vendor modules themselves: %d" % len(provided))
     absolute_missing, absolute_bad = compare(
-        absolute_ref, built, "vendor modules, crc read as absolute", out, exported
+        absolute_ref, built, "vendor modules, crc read as absolute", out, exported, provided
     )
     relative_missing, relative_bad = compare(
-        relative_ref, built, "vendor modules, crc read as relative (CONFIG_MODULE_REL_CRCS)", out, exported
+        relative_ref, built, "vendor modules, crc read as relative (CONFIG_MODULE_REL_CRCS)", out, exported, provided
     )
 
     if len(relative_bad) < len(absolute_bad):
