@@ -17,7 +17,10 @@ each one was rejected. Sparse images are not handled here; run simg2img first.
 
 import argparse
 import hashlib
+import os
+import shutil
 import struct
+import subprocess
 import sys
 
 RESERVED = 4096
@@ -146,6 +149,26 @@ def load(fh):
     return header, partitions, extents, block_size
 
 
+SPARSE_MAGIC = 0xED26FF3A
+
+
+def is_sparse(path):
+    """Android sparse images are what the build system writes; the filesystem
+    signature is not at offset 1024 until they are converted back."""
+    with open(path, "rb") as fh:
+        head = fh.read(4)
+    return len(head) == 4 and struct.unpack("<I", head)[0] == SPARSE_MAGIC
+
+
+def unsparse(path):
+    if shutil.which("simg2img") is None:
+        die(f"{path} is an Android sparse image and simg2img is not installed")
+    raw = path + ".raw"
+    if subprocess.run(["simg2img", path, raw]).returncode != 0:
+        die(f"simg2img failed on {path}")
+    os.replace(raw, path)
+
+
 def looks_like_filesystem(path):
     with open(path, "rb") as fh:
         fh.seek(1024)
@@ -211,9 +234,12 @@ def main():
                 else:
                     die(f"unsupported extent target type {target_type}")
 
+    if is_sparse(out):
+        print(f"{out}: Android sparse image, converting with simg2img")
+        unsparse(out)
     kind = looks_like_filesystem(out)
     if kind is None:
-        die(f"{out} is not ext4 or f2fs; the metadata read was wrong")
+        die(f"{out} is neither ext4 nor f2fs after conversion; the metadata read was wrong")
     print(f"{out}: {kind} image")
     return 0
 
