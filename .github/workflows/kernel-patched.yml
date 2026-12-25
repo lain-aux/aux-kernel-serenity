@@ -415,7 +415,7 @@ jobs:
             ls -l super.img
             echo "super.img magic after conversion: $(od -An -tx1 -N4 super.img | tr -d ' \n')"
             python3 "$KERNEL_REPO/lpunpack.py" --image super.img --debug --list || true
-            if python3 "$KERNEL_REPO/lpunpack.py" --image super.img \
+            if python3 "$KERNEL_REPO/lpunpack.py" --image super.img --debug \
                  --partition vendor_dlkm --out vendor_dlkm.img; then
               mkdir -p dlkm
               debugfs -R "rdump /lib/modules $WORK/dlkm" vendor_dlkm.img >/dev/null 2>&1 || true
@@ -877,8 +877,14 @@ jobs:
             exit 0
           fi
           cd "$SRC"
+          # The kernel's own vermagic, read from a module this build produced: the
+          # kernel ignores the release part when a module carries version information,
+          # so the comparison needs the flags half as well as the release.
+          kernel_magic=$(modinfo -F vermagic "$(find . -path ./Documentation -prune -o -name '*.ko' -print | head -1)" 2>/dev/null || true)
+          echo "kernel vermagic: ${kernel_magic:-unknown}"
           python3 "$KERNEL_REPO/kmi-check.py" modules \
             --ko-dir "$WORK/modules" \
+            --kernel-vermagic "$kernel_magic" \
             --symvers Module.symvers \
             --system-map System.map \
             --release "$(cat include/config/kernel.release)" \

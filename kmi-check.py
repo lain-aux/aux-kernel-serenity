@@ -211,28 +211,60 @@ def dump_section(ko, section, dest):
 
 
 def read_versions(ko, tmpdir, index):
-    info = section_info(ko, "__versions")
-    if not info:
-        return None
-    addr, size = info
-    dest = os.path.join(tmpdir, f"versions-{index}.bin")
-    if not dump_section(ko, "__versions", dest):
-        return None
-    with open(dest, "rb") as fh:
-        blob = fh.read()
+    """Every crc the module carries, or None when it carries none.
+
+    Two layouts exist. The classic one is __versions, an array of
+    {unsigned long crc; char name[56]}. A kernel built with
+    CONFIG_EXTENDED_MODVERSIONS writes __version_ext_crcs (u32 per symbol) and
+    __version_ext_names (the names, NUL separated, in the same order) instead, and
+    that is the layout the phone's modules use. Reading only the classic one made
+    every module look unversioned, which turned the crc comparison into a presence
+    check without saying so.
+    """
     entries = []
-    for offset in range(0, len(blob) - VERSIONS_RECORD + 1, VERSIONS_RECORD):
-        raw_crc, raw_name = struct.unpack_from("<Q56s", blob, offset)
-        name = raw_name.split(b"\0", 1)[0].decode("utf-8", "replace").strip()
-        if not name:
-            continue
-        field_addr = addr + offset
-        absolute = raw_crc & 0xFFFFFFFF
-        # CONFIG_MODULE_REL_CRCS stores the crc as an offset from the field
-        relative = (field_addr + struct.unpack("<q", struct.pack("<Q", raw_crc))[0]) & 0xFFFFFFFF
-        entries.append((name, absolute, relative))
-    os.unlink(dest)
-    return entries
+
+    info = section_info(ko, "__versions")
+    if info:
+        addr, _size = info
+        dest = os.path.join(tmpdir, f"versions-{index}.bin")
+        if dump_section(ko, "__versions", dest):
+            with open(dest, "rb") as fh:
+                blob = fh.read()
+            for offset in range(0, len(blob) - VERSIONS_RECORD + 1, VERSIONS_RECORD):
+                raw_crc, raw_name = struct.unpack_from("<Q56s", blob, offset)
+                name = raw_name.split(b"\0", 1)[0].decode("utf-8", "replace").strip()
+                if not name:
+                    continue
+                field_addr = addr + offset
+                absolute = raw_crc & 0xFFFFFFFF
+                # CONFIG_MODULE_REL_CRCS stores the crc as an offset from the field
+                relative = (field_addr + struct.unpack("<q", struct.pack("<Q", raw_crc))[0]) & 0xFFFFFFFF
+                entries.append((name, absolute, relative))
+            os.unlink(dest)
+
+    crcs_info = section_info(ko, "__version_ext_crcs")
+    names_info = section_info(ko, "__version_ext_names")
+    if crcs_info and names_info:
+        crcs_path = os.path.join(tmpdir, f"ext-crcs-{index}.bin")
+        names_path = os.path.join(tmpdir, f"ext-names-{index}.bin")
+        if dump_section(ko, "__version_ext_crcs", crcs_path) and \
+                dump_section(ko, "__version_ext_names", names_path):
+            with open(crcs_path, "rb") as fh:
+                crcs = fh.read()
+            with open(names_path, "rb") as fh:
+                names = fh.read().split(b"\0")
+            count = len(crcs) // 4
+            for i in range(min(count, len(names))):
+                name = names[i].decode("utf-8", "replace").strip()
+                if not name:
+                    continue
+                crc = struct.unpack_from("<I", crcs, i * 4)[0]
+                entries.append((name, crc, crc))
+        for path in (crcs_path, names_path):
+            if os.path.exists(path):
+                os.unlink(path)
+
+    return entries or None
 
 
 def vermagic(ko):
@@ -326,7 +358,23 @@ def parse_manifest(path):
     return meta, symbols
 
 
-def check_modules(ko_dir, built, release, out, exported=None, skip_vermagic=False):
+def same_magic(module_magic, kernel_magic, has_version_info):
+    """The kernel's rule, from kernel/module/version.c:
+
+        /* First part is kernel version, which we ignore if module has crcs. */
+
+    A module that carries version information is compared on what follows the first
+    space only, so a different build id or commit in the release string does not
+    stop it loading. One that carries none is compared in full.
+    """
+    if has_version_info:
+        module_magic = module_magic.partition(" ")[2]
+        kernel_magic = kernel_magic.partition(" ")[2]
+    return module_magic == kernel_magic
+
+
+def check_modules(ko_dir, built, release, out, exported=None, skip_vermagic=False,
+                  kernel_vermagic=""):
     kos = []
     for root, _dirs, files in os.walk(ko_dir):
         for name in sorted(files):
@@ -339,13 +387,31 @@ def check_modules(ko_dir, built, release, out, exported=None, skip_vermagic=Fals
     out(f"vendor modules found: {len(kos)}")
 
     bad_vermagic = []
-    for ko in kos:
+    want_magic = kernel_vermagic or release
+    imported = {}
+    provided = set()
+    unversioned = {}
+    for index, ko in enumerate(kos):
+        provided |= module_exports(ko)
+        # The crcs come first: whether the module carries any is what decides how
+        # its vermagic is compared.
+        entries = read_versions(ko, "/tmp", index)
         magic = vermagic(ko)
-        if not magic:
+        if magic and want_magic and not same_magic(magic, want_magic, entries is not None):
+            bad_vermagic.append((os.path.basename(ko), magic, want_magic))
+        if entries is None:
+            # No crc table at all. That is not "nothing to check": every symbol
+            # the module imports still has to be exported, or the load fails with
+            # "Unknown symbol".
+            names = undefined_symbols(ko)
+            unversioned[os.path.basename(ko)] = names
+            out(
+                f"  {os.path.basename(ko)}: no version information, "
+                f"{len(names)} imports checked for presence only"
+            )
             continue
-        module_release = magic.split(" ", 1)[0]
-        if release and module_release != release:
-            bad_vermagic.append((os.path.basename(ko), magic, release))
+        for name, absolute, relative in entries:
+            imported.setdefault(name, []).append((absolute, relative))
 
     if bad_vermagic:
         out("\nVERMAGIC MISMATCH (these modules will refuse to load):")
@@ -355,7 +421,7 @@ def check_modules(ko_dir, built, release, out, exported=None, skip_vermagic=Fals
         if len(bad_vermagic) > 40:
             out(f"  ... and {len(bad_vermagic) - 40} more")
     else:
-        out(f"\nvermagic: every module matches the kernel release {release or '(not given)'}")
+        out(f"\nvermagic: every module matches the kernel {want_magic or '(not given)'}")
 
     if bad_vermagic and skip_vermagic:
         out("\nthese mismatches are not counted as failures here (--skip-vermagic):")
@@ -365,26 +431,6 @@ def check_modules(ko_dir, built, release, out, exported=None, skip_vermagic=Fals
     # A vermagic mismatch is a load failure for a vendor module, which nothing
     # rewrites, and only a warning for a module a shim loads and repatches.
     magic_failures = [] if skip_vermagic else [b[0] for b in bad_vermagic]
-
-    imported = {}
-    provided = set()
-    unversioned = {}
-    for index, ko in enumerate(kos):
-        provided |= module_exports(ko)
-        entries = read_versions(ko, "/tmp", index)
-        if entries is None:
-            # No crc table at all. That is not "nothing to check": every symbol
-            # the module imports still has to be exported, or the load fails with
-            # "Unknown symbol".
-            names = undefined_symbols(ko)
-            unversioned[os.path.basename(ko)] = names
-            out(
-                f"  {os.path.basename(ko)}: no __versions section, "
-                f"{len(names)} imports checked for presence only"
-            )
-            continue
-        for name, absolute, relative in entries:
-            imported.setdefault(name, []).append((absolute, relative))
 
     unversioned_missing = []
     if unversioned:
@@ -437,6 +483,7 @@ def main():
 
     mods = sub.add_parser("modules", help="compare against the phone's vendor modules")
     mods.add_argument("--ko-dir", required=True)
+    mods.add_argument("--kernel-vermagic", default="")
     mods.add_argument("--symvers", required=True)
     mods.add_argument("--release", default="")
     mods.add_argument("--report")
@@ -530,6 +577,7 @@ def main():
             out,
             exported,
             skip_vermagic=getattr(args, "skip_vermagic", False),
+            kernel_vermagic=getattr(args, "kernel_vermagic", ""),
         )
 
     if args.report:
