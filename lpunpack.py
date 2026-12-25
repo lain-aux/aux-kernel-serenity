@@ -8,10 +8,11 @@ system/core/fs_mgr/liblp/include/liblp/metadata_format.h), copies the partition'
 extents out, and refuses to hand back a file that is not an ext4 or f2fs image,
 so a misread fails loudly instead of looking plausible.
 
-  lpunpack.py --image super.img --list
+  lpunpack.py --image super.img --list [--debug]
   lpunpack.py --image super.img --partition vendor_dlkm --out vendor_dlkm.img
 
-Sparse images are not handled here; run simg2img first.
+Both the primary and the backup metadata copies are tried, and --debug says why
+each one was rejected. Sparse images are not handled here; run simg2img first.
 """
 
 import argparse
@@ -26,9 +27,16 @@ SECTOR = 512
 TARGET_LINEAR = 0
 TARGET_ZERO = 1
 
+DEBUG = False
+
 
 def die(message):
     sys.exit(f"lpunpack: {message}")
+
+
+def debug(message):
+    if DEBUG:
+        print(f"lpunpack: {message}")
 
 
 def read_geometry(fh):
@@ -39,6 +47,10 @@ def read_geometry(fh):
     magic, struct_size, checksum, max_size, slot_count, block_size = struct.unpack(
         "<II32sIII", blob
     )
+    debug(
+        f"geometry at {RESERVED}: magic 0x{magic:08x} struct_size {struct_size} "
+        f"max_size {max_size} slots {slot_count} block {block_size}"
+    )
     if magic != GEOMETRY_MAGIC:
         die(f"no LP geometry at offset {RESERVED} (magic 0x{magic:08x}); not a super image")
     check = hashlib.sha256(blob[:8] + b"\0" * 32 + blob[40:]).digest()
@@ -48,15 +60,16 @@ def read_geometry(fh):
 
 
 def read_header(fh, offset):
+    """Return (header, None) or (None, reason)."""
     fh.seek(offset)
     head = fh.read(256)
     if len(head) != 256:
-        return None
+        return None, "short read"
     magic, major, minor, header_size = struct.unpack_from("<IHHI", head, 0)
     if magic != HEADER_MAGIC:
-        return None
+        return None, f"magic 0x{magic:08x}"
     if header_size < 128 or header_size > 4096:
-        return None
+        return None, f"header_size {header_size}"
     header_checksum = head[12:44]
     tables_size = struct.unpack_from("<I", head, 44)[0]
     tables_checksum = head[48:80]
@@ -65,14 +78,14 @@ def read_header(fh, offset):
     body = bytearray(head[:header_size])
     body[12:44] = b"\0" * 32
     if hashlib.sha256(bytes(body)).digest() != header_checksum:
-        return None
+        return None, "header checksum"
 
     fh.seek(offset + header_size)
     tables = fh.read(tables_size)
     if len(tables) != tables_size:
-        return None
+        return None, "short tables"
     if hashlib.sha256(tables).digest() != tables_checksum:
-        return None
+        return None, "tables checksum"
 
     return {
         "major": major,
@@ -83,7 +96,7 @@ def read_header(fh, offset):
         "extents": descs[1],
         "groups": descs[2],
         "block_devices": descs[3],
-    }
+    }, None
 
 
 def table(header, descriptor, entry_size, unpack):
@@ -111,11 +124,16 @@ def parse_extent(blob):
 def load(fh):
     max_size, slot_count, block_size = read_geometry(fh)
     header = None
-    for slot in range(max(slot_count, 1)):
-        candidate = read_header(fh, RESERVED + RESERVED + slot * max_size)
+    # liblp keeps one copy per slot and then a backup of each: slots 0..n-1 are the
+    # primaries, n..2n-1 the backups, all the same size.
+    for slot in range(max(slot_count, 1) * 2):
+        offset = RESERVED + RESERVED + slot * max_size
+        candidate, reason = read_header(fh, offset)
         if candidate:
+            debug(f"metadata slot {slot} at {offset}: ok (v{candidate['major']}.{candidate['minor']})")
             header = candidate
             break
+        debug(f"metadata slot {slot} at {offset}: {reason}")
     if header is None:
         die("no valid LP metadata slot found")
     partitions = table(header, header["partitions"], 52, parse_partition)
@@ -137,12 +155,15 @@ def looks_like_filesystem(path):
 
 
 def main():
+    global DEBUG
     ap = argparse.ArgumentParser()
     ap.add_argument("--image", required=True)
     ap.add_argument("--partition")
     ap.add_argument("--out")
     ap.add_argument("--list", action="store_true")
+    ap.add_argument("--debug", action="store_true")
     args = ap.parse_args()
+    DEBUG = args.debug
 
     with open(args.image, "rb") as fh:
         header, partitions, extents, block_size = load(fh)
