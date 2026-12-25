@@ -174,8 +174,30 @@ jobs:
             echo "tree_version: $tree_release"
           } >> "$WORK/run-info.txt"
 
-      - name: Stock boot image from the firmware
+      - name: Work out the cache key
         if: env.BOOT_URL == ''
+        run: |
+          set -euo pipefail
+          key="serenity-stock-$(printf '%s' "$FIRMWARE_URL" | sha256sum | cut -c1-12)"
+          echo "CACHE_KEY=$key" >> "$GITHUB_ENV"
+          echo "cache key: $key"
+
+      # The stock images are proprietary and expensive: 5 GB of firmware for three
+      # files. They are cached after the first extraction so later runs skip the
+      # download entirely, and the firmware is only a fallback when the cache misses.
+      - name: Restore the stock images
+        id: stock
+        if: env.BOOT_URL == ''
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            work/stock-boot.img
+            work/vendor-boot.img
+            work/modules
+          key: ${{ env.CACHE_KEY }}
+
+      - name: Stock images from the firmware package
+        if: env.BOOT_URL == '' && steps.stock.outputs.cache-hit != 'true'
         run: |
           set -euo pipefail
           cd "$WORK"
@@ -197,11 +219,55 @@ jobs:
           [ -n "$super" ] && mv "$super" super.img
           rm -rf fw
           ls -l stock-boot.img vendor-boot.img super.img 2>/dev/null || true
+
+          # Pull the vendor modules out once, here, so they go into the cache too.
+          mkdir -p modules
+          if [ -f vendor-boot.img ]; then
+            mkdir -p vb && cd vb
+            "$MAGISKBOOT" unpack ../vendor-boot.img || true
+            for ramdisk in ramdisk.cpio*; do
+              [ -f "$ramdisk" ] || continue
+              mkdir -p "x-$ramdisk"
+              (cd "x-$ramdisk" && cpio -idm --quiet < "../$ramdisk" 2>/dev/null || true)
+            done
+            find . -name '*.ko' -exec cp --parents {} ../modules/ \;
+            cd "$WORK"
+            echo "vendor_boot modules: $(find modules -name '*.ko' | wc -l)"
+          fi
+          if [ -f super.img ]; then
+            magic=$(od -An -tx1 -N4 super.img | tr -d ' \n')
+            if [ "$magic" = "3aff26ed" ]; then
+              echo "super.img is sparse, converting"
+              simg2img super.img super-raw.img && mv super-raw.img super.img
+            fi
+            python3 "$KERNEL_REPO/lpunpack.py" --image super.img --list || true
+            if python3 "$KERNEL_REPO/lpunpack.py" --image super.img \
+                 --partition vendor_dlkm --out vendor_dlkm.img; then
+              mkdir -p dlkm
+              debugfs -R "rdump /lib/modules $WORK/dlkm" vendor_dlkm.img >/dev/null 2>&1 || true
+              find dlkm -name '*.ko' -exec cp --parents {} modules/ \;
+            else
+              echo "::warning::vendor_dlkm could not be pulled out of super.img; the ABI check covers vendor_boot only"
+            fi
+          fi
+          # super.img is the 6 GB part and nothing after this needs it.
+          rm -f super.img vendor_dlkm.img
+          echo "modules collected: $(find modules -name '*.ko' | wc -l)"
           {
             echo "boot_img_bytes: $(stat -c %s stock-boot.img)"
             [ -f vendor-boot.img ] && echo "vendor_boot_bytes: $(stat -c %s vendor-boot.img)"
-            [ -f super.img ] && echo "super_bytes: $(stat -c %s super.img)"
+            echo "vendor_modules: $(find modules -name '*.ko' | wc -l)"
           } >> "$WORK/run-info.txt"
+
+      - name: Cache the stock images for the next run
+        if: success() && env.BOOT_URL == '' && steps.stock.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            work/stock-boot.img
+            work/vendor-boot.img
+            work/modules
+          key: ${{ env.CACHE_KEY }}
 
       - name: Take the phone's own boot image
         if: env.BOOT_URL != ''
@@ -367,49 +433,18 @@ jobs:
             --system-map System.map \
             --report "$WORK/kmi-report.txt" | tee "$WORK/kmi-stg.txt"
 
-      - name: Collect the phone's own vendor modules
+      - name: Count the modules that will be compared
         if: env.KERNEL_ONLY != 'true'
         run: |
           set -euo pipefail
           cd "$WORK"
           mkdir -p modules
-          if [ -f vendor-boot.img ]; then
-            mkdir -p vb && cd vb
-            "$MAGISKBOOT" unpack ../vendor-boot.img || true
-            for ramdisk in ramdisk.cpio*; do
-              [ -f "$ramdisk" ] || continue
-              mkdir -p "x-$ramdisk"
-              (cd "x-$ramdisk" && cpio -idm --quiet < "../$ramdisk" 2>/dev/null || true)
-            done
-            find . -name '*.ko' -exec cp --parents {} ../modules/ \;
-            cd "$WORK"
-            echo "vendor_boot modules: $(find modules -name '*.ko' | wc -l)"
-          else
-            echo "::warning::no vendor_boot.img, so no first-stage modules to compare"
-          fi
-          if [ -f super.img ]; then
-            magic=$(od -An -tx1 -N4 super.img | tr -d ' \n')
-            if [ "$magic" = "3aff26ed" ]; then
-              echo "super.img is sparse, converting"
-              simg2img super.img super-raw.img && mv super-raw.img super.img
-            fi
-            python3 "$KERNEL_REPO/lpunpack.py" --image super.img --list || true
-            if python3 "$KERNEL_REPO/lpunpack.py" --image super.img \
-                 --partition vendor_dlkm --out vendor_dlkm.img; then
-              mkdir -p dlkm
-              debugfs -R "rdump /lib/modules $WORK/dlkm" vendor_dlkm.img >/dev/null 2>&1 || true
-              find dlkm -name '*.ko' -exec cp --parents {} modules/ \;
-              echo "modules after vendor_dlkm: $(find modules -name '*.ko' | wc -l)"
-            else
-              echo "::warning::vendor_dlkm could not be pulled out of super.img; the check covers vendor_boot only"
-            fi
-          fi
           count=$(find modules -name '*.ko' | wc -l)
-          echo "total modules: $count"
-          echo "vendor_modules: $count" >> "$WORK/run-info.txt"
+          echo "modules available: $count"
           if [ "$count" -eq 0 ]; then
-            echo "::warning::no .ko files found in the firmware images; the vendor check is skipped"
+            echo "::warning::no .ko files from the firmware or the cache; the ABI check is skipped"
           fi
+          grep -q '^vendor_modules:' "$WORK/run-info.txt" || echo "vendor_modules: $count" >> "$WORK/run-info.txt"
 
       - name: ABI check against the phone's own vendor modules
         # This is the gate. If these modules cannot load, the phone does not boot.

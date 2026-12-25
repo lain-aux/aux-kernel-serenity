@@ -18,8 +18,12 @@ the phone's own files.
    serve an arbitrary commit as a ref, so the tree comes from Gitiles' own archive
    of that commit: the API is asked what the pin resolves to, the archive is that
    exact SHA, and a pin that resolves to anything else fails the run.
-3. **Downloads the firmware package** and pulls out `boot.img`, `vendor_boot.img`
-   and `super.img`.
+3. **Gets the stock images**, and caches them. The first run downloads the firmware
+   package and pulls out `boot.img`, `vendor_boot.img` and the vendor modules out of
+   `super.img`; those three are then cached under a key derived from the firmware
+   URL, so later runs skip the 5 GB download entirely and the firmware is only a
+   fallback when the cache misses. Nothing proprietary goes into a repository: the
+   cache is the repository's own Actions cache.
 4. **Reads two things out of the stock kernel**: its release string, and the config
    it was built with (`CONFIG_IKCONFIG=y`, so `scripts/extract-ikconfig` gets it).
    The release string must match the pinned tree's version, and `CONFIG_LOCALVERSION`
