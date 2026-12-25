@@ -360,55 +360,6 @@ jobs:
             || { echo "::error::the kABI patch did not move sysvsem out of its old place"; exit 1; }
           echo "kABI patch applied: SYSVIPC can be enabled without moving struct task_struct"
 
-      - name: Generate the ABI symbol list
-        # Module.symvers depends on abi_symbollist.raw when CONFIG_MODVERSIONS is on,
-        # and nothing in the tree generates it: Kleaf does, from the KMI symbol lists.
-        # A plain make therefore dies in modpost with "No rule to make target
-        # 'abi_symbollist.raw'". Flattening the tree's own symbol lists into it is
-        # what Kleaf's flattening step does.
-        run: |
-          set -euo pipefail
-          cd "$SRC"
-          python3 - <<'PY'
-          import pathlib
-          import re
-
-          # The KMI symbol lists live in android/ in some trees and in
-          # gki/<arch>/symbols/ in this one; take whichever is there.
-          roots = [pathlib.Path("android"), pathlib.Path("gki/aarch64/symbols")]
-          files = []
-          for root in roots:
-              if not root.is_dir():
-                  continue
-              files += [p for p in root.rglob("*")
-                        if p.is_file() and "abi_gki_aarch64" in p.name
-                        and p.suffix not in (".xml", ".stg")]
-          symbols = set()
-          for path in files:
-              for line in path.read_text(errors="replace").splitlines():
-                  line = line.split("#")[0].strip()
-                  if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", line):
-                      symbols.add(line)
-          source = f"{len(files)} symbol list files"
-          if not symbols:
-              # Last resort: the ABI definition lists every symbol in the KMI.
-              stg = pathlib.Path("gki/aarch64/abi.stg")
-              if stg.is_file():
-                  for line in stg.read_text(errors="replace").splitlines():
-                      match = re.match(r'\s*name:\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*$', line)
-                      if match:
-                          symbols.add(match.group(1))
-                  source = "gki/aarch64/abi.stg"
-          if not symbols:
-              raise SystemExit(
-                  "no KMI symbols found in the tree: refusing to write an empty ABI symbol list"
-              )
-          pathlib.Path("abi_symbollist.raw").write_text("\n".join(sorted(symbols)) + "\n")
-          print(f"abi_symbollist.raw: {len(symbols)} symbols from {source}")
-          PY
-          ls -l abi_symbollist.raw
-          echo "abi_symbollist: $(wc -l < abi_symbollist.raw) symbols" >> "$WORK/run-info.txt"
-
       - name: Configure
         run: |
           set -euo pipefail
@@ -485,6 +436,10 @@ jobs:
           echo "module_versions: $(grep -E '^CONFIG_MODVERSIONS=' .config || echo 'CONFIG_MODVERSIONS not set')" >> "$WORK/run-info.txt"
           echo "extended_modversions: $(grep -E '^CONFIG_EXTENDED_MODVERSIONS=' .config || echo 'CONFIG_EXTENDED_MODVERSIONS not set')" >> "$WORK/run-info.txt"
           echo "force_load: $(grep -E '^CONFIG_MODULE_FORCE_LOAD=' .config || echo 'CONFIG_MODULE_FORCE_LOAD not set')" >> "$WORK/run-info.txt"
+          echo "module_sig_force: $(grep -E '^CONFIG_MODULE_SIG_FORCE=' .config || echo 'CONFIG_MODULE_SIG_FORCE not set')" >> "$WORK/run-info.txt"
+          echo "module_sig_protect: $(grep -E '^CONFIG_MODULE_SIG_PROTECT=' .config || echo 'CONFIG_MODULE_SIG_PROTECT not set')" >> "$WORK/run-info.txt"
+          echo "module_sig_protect_list: $(grep -E '^CONFIG_MODULE_SIG_PROTECT_LIST=' .config || echo 'CONFIG_MODULE_SIG_PROTECT_LIST not set')" >> "$WORK/run-info.txt"
+          echo "unused_ksyms_whitelist: $(grep -E '^CONFIG_UNUSED_KSYMS_WHITELIST=' .config || echo 'CONFIG_UNUSED_KSYMS_WHITELIST not set')" >> "$WORK/run-info.txt"
 
           # What the container stack actually needs, recorded from the built config, so
           # it can be compared against what an out-of-tree module like lkm4ctr supplies.
@@ -498,6 +453,93 @@ jobs:
             prereqs="$prereqs $opt=${value:-n}"
           done
           echo "container_prereqs:$prereqs" >> "$WORK/run-info.txt"
+
+      - name: Generate the build inputs
+        # Two files the Android build expects to be handed to it, which Kleaf
+        # generates and a plain make has no rule for. Both are produced here, before
+        # the compile, and the run stops immediately if either cannot be made.
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          python3 - <<'PY'
+          import pathlib
+          import re
+
+          # 1. abi_symbollist.raw: the KMI symbol list, flattened. Module.symvers
+          # depends on it through CONFIG_UNUSED_KSYMS_WHITELIST when the phone's
+          # config trims unused ksyms.
+          roots = [pathlib.Path("android"), pathlib.Path("gki/aarch64/symbols")]
+          files = []
+          for root in roots:
+              if not root.is_dir():
+                  continue
+              files += [p for p in root.rglob("*")
+                        if p.is_file() and "abi_gki_aarch64" in p.name
+                        and p.suffix not in (".xml", ".stg")]
+          symbols = set()
+          for path in files:
+              for line in path.read_text(errors="replace").splitlines():
+                  line = line.split("#")[0].strip()
+                  if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", line):
+                      symbols.add(line)
+          source = f"{len(files)} symbol list files"
+          if not symbols:
+              stg = pathlib.Path("gki/aarch64/abi.stg")
+              if stg.is_file():
+                  for line in stg.read_text(errors="replace").splitlines():
+                      match = re.match(r'\s*name:\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*$', line)
+                      if match:
+                          symbols.add(match.group(1))
+                  source = "gki/aarch64/abi.stg"
+          if not symbols:
+              raise SystemExit(
+                  "no KMI symbols found in the tree: refusing to write an empty ABI symbol list"
+              )
+          pathlib.Path("abi_symbollist.raw").write_text("\n".join(sorted(symbols)) + "\n")
+          print(f"abi_symbollist.raw: {len(symbols)} symbols from {source}")
+
+          # 2. protected_module_names_list: modpost wants it when the phone's config
+          # sets CONFIG_MODULE_SIG_PROTECT_LIST. The list names signed modules whose
+          # exports only other protected modules may import. The vendor's own list is
+          # not in this tree, and an empty one protects nothing, which is the
+          # permissive direction: nothing is refused because of it.
+          config = pathlib.Path(".config").read_text(errors="replace")
+          match = re.search(r'^CONFIG_MODULE_SIG_PROTECT_LIST="?([^"\n]*)"?$', config, re.M)
+          protect = match.group(1).strip() if match else ""
+          if protect:
+              target = pathlib.Path(protect)
+              if not target.exists():
+                  target.write_text("")
+                  print(f"{protect}: created empty (the vendor list is not in this tree; "
+                        "an empty list protects nothing)")
+              else:
+                  print(f"{protect}: already in the tree")
+          else:
+              print("CONFIG_MODULE_SIG_PROTECT_LIST is not set: no protected module list needed")
+          PY
+          ls -l abi_symbollist.raw
+          {
+            echo "abi_symbollist: $(wc -l < abi_symbollist.raw) symbols"
+            echo "module_sig_protect_list: $(grep -E '^CONFIG_MODULE_SIG_PROTECT_LIST=' .config 2>/dev/null || echo 'not set')"
+          } >> "$WORK/run-info.txt"
+
+      - name: Preflight the build inputs
+        # Ask make what it needs before spending 35 minutes compiling. Anything Kleaf
+        # would have generated shows up here as "No rule to make target", so the run
+        # fails in seconds naming the file, instead of at the end of the build.
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          report="$WORK/preflight.txt"
+          make -k -n ARCH=arm64 LLVM="$LLVM" Module.symvers > "$report" 2>&1 || true
+          grep -E "No rule to make target" "$report" | sort -u > "$WORK/preflight-missing.txt" || true
+          if [ -s "$WORK/preflight-missing.txt" ]; then
+            cat "$WORK/preflight-missing.txt"
+            echo "::error::the build needs files that nothing in the tree generates"
+            exit 1
+          fi
+          echo "preflight: every input make wants has a rule"
+          echo "preflight: clean, $(wc -l < "$report") lines of make plan" >> "$WORK/run-info.txt"
 
       - name: Build the kernel
         run: |
