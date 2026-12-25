@@ -107,3 +107,11 @@ A kernel and a KMI result with no firmware download:
 ```sh
 gh workflow run kernel-patched.yml -f kernel_only=true
 ```
+
+## Where this repository comes from
+
+Copied from `auroxion/ZygOS-Droidspaces` at commit `105481b`, which holds the whole ZygOS
+integration on Droidspaces. Only the kernel material is here: the workflow is at
+`.github/workflows/kernel-patched.yml` and the scripts, the config fragment and the patch sit
+at the repository root, so the workflow's `KERNEL_REPO` is the checkout itself. The file
+history carried over from that repository.

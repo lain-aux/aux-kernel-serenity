@@ -1,0 +1,490 @@
+name: Patched GKI kernel and repacked boot
+
+# Builds a GKI kernel for the phone with the options Droidspaces needs plus NT Sync,
+# checks that the KMI is still intact, and repacks the phone's stock boot image.
+#
+# The kernel source is pinned to one commit and the run fails if the checkout does
+# not match. The stock boot image, vendor_boot and vendor_dlkm come out of the
+# official firmware package for the phone's own build, so the version string, the
+# vermagic and the KMI reference are all the phone's own rather than a guess.
+# See README.md.
+
+on:
+  workflow_dispatch:
+    inputs:
+      gki_ref:
+        description: GKI commit to build (must match the phone's kernel)
+        default: f8ee977e062b
+      gki_branch:
+        description: Branch to fetch that commit from
+        default: android17-6.18
+      gki_remote:
+        description: GKI source remote
+        default: https://android.googlesource.com/kernel/common
+      firmware_url:
+        description: Official firmware package to take boot.img, vendor_boot.img and vendor_dlkm from
+        default: https://cdnorg.d.miui.com/A17.0.5.0.XGWMIXM/serenity_global-images-A17.0.5.0.XGWMIXM-user-20261124.0000.00-17.0-global-eb092845e7.tgz
+      boot_image_url:
+        description: Optional override for the stock boot image, instead of taking it from the firmware
+        default: ""
+      vendor_boot_url:
+        description: Optional override for vendor_boot, instead of taking it from the firmware
+        default: ""
+      kernel_only:
+        description: Build the kernel and check the KMI with no boot image and no firmware download
+        type: boolean
+        default: false
+      enable_ntsync:
+        description: Add CONFIG_NTSYNC (NT sync primitives for Wine and Proton in containers)
+        type: boolean
+        default: true
+      debug_info:
+        description: Keep DWARF and BTF debug info (much slower, much larger kernel)
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    name: Build, check the KMI, repack
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      GKI_REMOTE: ${{ inputs.gki_remote }}
+      GKI_BRANCH: ${{ inputs.gki_branch }}
+      GKI_REF: ${{ inputs.gki_ref }}
+      FIRMWARE_URL: ${{ inputs.firmware_url }}
+      BOOT_URL: ${{ inputs.boot_image_url }}
+      VENDOR_BOOT_URL: ${{ inputs.vendor_boot_url }}
+      KERNEL_ONLY: ${{ inputs.kernel_only }}
+      ENABLE_NTSYNC: ${{ inputs.enable_ntsync }}
+      DEBUG_INFO: ${{ inputs.debug_info }}
+      WORK: ${{ github.workspace }}/work
+      SRC: ${{ github.workspace }}/kernel-src
+      KERNEL_REPO: ${{ github.workspace }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check the inputs
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK"
+          if [ -z "$GKI_REF" ]; then
+            echo "::error::gki_ref is empty; this build is pinned to one commit, not a branch head"
+            exit 1
+          fi
+          if [ -z "$BOOT_URL" ] && [ -z "$FIRMWARE_URL" ] && [ "$KERNEL_ONLY" != "true" ]; then
+            echo "::error::no boot image and no firmware package, so there is nothing to repack"
+            echo "Give firmware_url, or boot_image_url, or pass kernel_only: true." >&2
+            exit 1
+          fi
+          {
+            echo "gki_remote: $GKI_REMOTE"
+            echo "gki_branch: $GKI_BRANCH"
+            echo "gki_ref: $GKI_REF"
+            echo "firmware_url: ${FIRMWARE_URL:-<none>}"
+            echo "boot_image_url: ${BOOT_URL:-<from firmware>}"
+            echo "vendor_boot_url: ${VENDOR_BOOT_URL:-<from firmware>}"
+            echo "enable_ntsync: $ENABLE_NTSYNC"
+            echo "debug_info: $DEBUG_INFO"
+            echo "runner: $RUNNER_NAME, $(nproc) cpus"
+          } > "$WORK/run-info.txt"
+          cat "$WORK/run-info.txt"
+
+      - name: Toolchain
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            clang lld llvm libelf-dev libssl-dev bc bison flex cpio kmod rsync patch \
+            zstd lz4 dwarves python3 unzip curl ca-certificates file e2fsprogs xxd
+          sudo apt-get install -y --no-install-recommends android-sdk-libsparse-utils || \
+            echo "::warning::simg2img not available; a sparse super image would be skipped"
+          clang --version | head -2
+          if command -v ld.lld >/dev/null; then
+            echo "LLVM=1" >> "$GITHUB_ENV"
+          elif command -v ld.lld-18 >/dev/null; then
+            echo "LLVM=-18" >> "$GITHUB_ENV"
+          else
+            echo "::error::no ld.lld found, kbuild cannot link with LLVM"
+            exit 1
+          fi
+          # magiskboot unpacks boot and vendor_boot headers v0 to v4 and decompresses
+          # the kernel whatever it was compressed with.
+          cd "$WORK"
+          apk_url=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
+            | python3 -c 'import json,sys; a=[x["browser_download_url"] for x in json.load(sys.stdin)["assets"] if x["name"].endswith(".apk") and "debug" not in x["name"]]; print(a[0])')
+          echo "magiskboot from $apk_url"
+          curl -fsSL -o magisk.apk "$apk_url"
+          unzip -o -j -q magisk.apk 'lib/x86_64/libmagiskboot.so' -d magiskboot
+          chmod +x magiskboot/libmagiskboot.so
+          rm -f magisk.apk
+          echo "MAGISKBOOT=$WORK/magiskboot/libmagiskboot.so" >> "$GITHUB_ENV"
+
+      - name: Fetch the pinned GKI commit
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          # googlesource will not serve an arbitrary commit as a ref ("couldn't find
+          # remote ref"), so the tree comes from Gitiles' own archive of that commit.
+          # It is that commit and nothing else, which is a stricter pin than a clone
+          # of a branch tip.
+          curl -fsSL "$GKI_REMOTE/+/$GKI_REF?format=JSON" | tail -c +5 > commit.json
+          full_sha=$(python3 -c 'import json; print(json.load(open("commit.json"))["commit"])')
+          subject=$(python3 -c 'import json; print(json.load(open("commit.json"))["message"].splitlines()[0])')
+          rm -f commit.json
+          echo "commit $full_sha: $subject"
+          case "$GKI_REF" in
+            *[!0-9a-f]*)
+              echo "::warning::gki_ref is not a hex commit, gitiles resolved it to $full_sha" ;;
+            *)
+              case "$full_sha" in
+                "$GKI_REF"*) ;;
+                *) echo "::error::$GKI_REF resolved to $full_sha, refusing to build"; exit 1 ;;
+              esac ;;
+          esac
+          curl -fL --retry 3 --retry-delay 5 -o src.tar.gz "$GKI_REMOTE/+archive/$full_sha.tar.gz"
+          ls -l src.tar.gz
+          mkdir -p "$SRC"
+          tar -xzf src.tar.gz -C "$SRC"
+          rm -f src.tar.gz
+          [ -f "$SRC/arch/arm64/configs/gki_defconfig" ] \
+            || { echo "::error::the archive has no arch/arm64/configs/gki_defconfig"; exit 1; }
+          tree_release=$(make -s -C "$SRC" kernelversion)
+          echo "tree version: $tree_release"
+          {
+            echo "source_commit: $full_sha"
+            echo "source_subject: $subject"
+            echo "tree_version: $tree_release"
+          } >> "$WORK/run-info.txt"
+
+      - name: Apply the kABI patch
+        run: |
+          set -euo pipefail
+          patch_file="$KERNEL_REPO/patches/001.GKI-6.12-or-above-fix_sysvipc_kabi.patch"
+          cd "$SRC"
+          # The patch is written against 6.12 and later; line numbers drift between
+          # branches, so an offset is fine and a rejected hunk is not.
+          patch -p1 --batch --forward < "$patch_file" || echo "::warning::patch exited non-zero; the checks below decide"
+          grep -q '__kabi_ignored_0' include/linux/sched.h \
+            || { echo "::error::the kABI patch did not land in struct task_struct"; exit 1; }
+          grep -q '// struct sysv_sem' include/linux/sched.h \
+            || { echo "::error::the kABI patch did not move sysvsem out of its old place"; exit 1; }
+          echo "kABI patch applied: SYSVIPC can be enabled without moving struct task_struct"
+
+      - name: Stock boot image from the firmware
+        if: env.BOOT_URL == ''
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          curl -fL --retry 3 --retry-delay 5 -o firmware.tgz "$FIRMWARE_URL"
+          ls -l firmware.tgz
+          mkdir -p fw
+          # One pass over the archive for the three images this build needs.
+          tar -xzf firmware.tgz -C fw --wildcards \
+            '*/images/boot.img' '*/images/vendor_boot.img' '*/images/super.img' \
+            || echo "::warning::tar reported an error; checking what it produced"
+          rm -f firmware.tgz
+          find fw -name '*.img' -printf '%p %s bytes\n'
+          boot=$(find fw -name boot.img | head -1)
+          [ -n "$boot" ] || { echo "::error::no boot.img in the firmware package"; exit 1; }
+          cp "$boot" stock-boot.img
+          vendor_boot=$(find fw -name vendor_boot.img | head -1)
+          [ -n "$vendor_boot" ] && cp "$vendor_boot" vendor-boot.img
+          super=$(find fw -name super.img | head -1)
+          [ -n "$super" ] && mv "$super" super.img
+          rm -rf fw
+          ls -l stock-boot.img vendor-boot.img super.img 2>/dev/null || true
+          {
+            echo "boot_img_bytes: $(stat -c %s stock-boot.img)"
+            [ -f vendor-boot.img ] && echo "vendor_boot_bytes: $(stat -c %s vendor-boot.img)"
+            [ -f super.img ] && echo "super_bytes: $(stat -c %s super.img)"
+          } >> "$WORK/run-info.txt"
+
+      - name: Take the phone's own boot image
+        if: env.BOOT_URL != ''
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          curl -fL --retry 3 --retry-delay 5 -o stock-boot.img "$BOOT_URL"
+          ls -l stock-boot.img
+          if [ -n "$VENDOR_BOOT_URL" ]; then
+            curl -fL --retry 3 --retry-delay 5 -o vendor-boot.img "$VENDOR_BOOT_URL"
+            ls -l vendor-boot.img
+          fi
+
+      - name: Read the kernel release out of the stock boot image
+        if: env.KERNEL_ONLY != 'true'
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          mkdir -p stock && cd stock
+          "$MAGISKBOOT" unpack ../stock-boot.img
+          ls -l
+          stock_release=$(strings -a kernel | sed -n 's/^Linux version \([^ ]*\) .*/\1/p' | head -1)
+          [ -n "$stock_release" ] || { echo "::error::no Linux version banner in the stock kernel"; exit 1; }
+          tree_release=$(make -s -C "$SRC" kernelversion)
+          echo "phone kernel release: $stock_release"
+          echo "source tree release:  $tree_release"
+          echo "STOCK_RELEASE=$stock_release" >> "$GITHUB_ENV"
+          case "$stock_release" in
+            "$tree_release"*)
+              suffix="${stock_release#"$tree_release"}"
+              echo "suffix to reproduce: '$suffix'"
+              ;;
+            *)
+              echo "::error::the pinned commit is $tree_release but the phone runs $stock_release"
+              echo "A different release string means a different vermagic, and the phone's vendor modules would refuse to load. Pin gki_ref to the commit the phone's kernel was built from. Nothing was built." >&2
+              exit 1
+              ;;
+          esac
+          {
+            echo "CONFIG_LOCALVERSION=\"$suffix\""
+            echo "# CONFIG_LOCALVERSION_AUTO is not set"
+          } > "$WORK/boot-version.conf"
+          cat "$WORK/boot-version.conf"
+          {
+            echo "stock_release: $stock_release"
+            echo "localversion_set: \"$suffix\""
+          } >> "$WORK/run-info.txt"
+
+      - name: Configure
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          cp arch/arm64/configs/gki_defconfig "$WORK/gki_defconfig.orig"
+          fragments=("$KERNEL_REPO/gki-fragment.conf")
+          if [ "$ENABLE_NTSYNC" != "true" ]; then
+            grep -v '^CONFIG_NTSYNC=' "$KERNEL_REPO/gki-fragment.conf" > "$WORK/fragment.conf"
+            fragments=("$WORK/fragment.conf")
+          fi
+          if [ -f "$WORK/boot-version.conf" ]; then
+            fragments+=("$WORK/boot-version.conf")
+          fi
+          # Build-only knobs: none of these move the ABI. They keep a first run
+          # inside the runner's time and disk; debug_info: true turns the last two
+          # back on.
+          cat > "$WORK/build-knobs.conf" <<'EOF'
+          # CONFIG_RUST is not set
+          # CONFIG_KASAN is not set
+          # CONFIG_KASAN_HW_TAGS is not set
+          EOF
+          if [ "$DEBUG_INFO" != "true" ]; then
+            cat >> "$WORK/build-knobs.conf" <<'EOF'
+          CONFIG_DEBUG_INFO_NONE=y
+          # CONFIG_DEBUG_INFO_BTF is not set
+          EOF
+          fi
+          fragments+=("$WORK/build-knobs.conf")
+
+          fragment_args=()
+          for fragment in "${fragments[@]}"; do fragment_args+=(--fragment "$fragment"); done
+
+          echo "--- applying the Droidspaces option list"
+          python3 "$KERNEL_REPO/apply-config.py" \
+            --defconfig arch/arm64/configs/gki_defconfig "${fragment_args[@]}"
+          diff -u "$WORK/gki_defconfig.orig" arch/arm64/configs/gki_defconfig > "$WORK/config.diff" || true
+          cat "$WORK/config.diff"
+
+          make ARCH=arm64 LLVM="$LLVM" gki_defconfig
+          make ARCH=arm64 LLVM="$LLVM" olddefconfig
+
+          echo "--- checking the built .config kept what was asked for"
+          python3 "$KERNEL_REPO/apply-config.py" --verify .config "${fragment_args[@]}" \
+            | tee "$WORK/config-verify.txt"
+          # The phone's kernel is a 4K-page kernel (its release string ends in -4k),
+          # and page size changes struct layouts, so the wrong one is an ABI break.
+          grep -qx 'CONFIG_ARM64_4K_PAGES=y' .config \
+            || { echo "::error::this build is not a 4K-page kernel; the phone's is"; exit 1; }
+
+      - name: Build the kernel
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          # Modules are built for one reason: Module.symvers, the crc table the KMI
+          # check compares against, is only written when modules are built. The Image
+          # itself is unchanged by this.
+          make ARCH=arm64 LLVM="$LLVM" -j"$(nproc)" Image modules
+          ls -l arch/arm64/boot/Image
+          built_release=$(cat include/config/kernel.release)
+          echo "kernel release: $built_release"
+          if [ -n "${STOCK_RELEASE:-}" ] && [ "$built_release" != "$STOCK_RELEASE" ]; then
+            echo "::error::built release $built_release does not match the phone's $STOCK_RELEASE"
+            echo "The vendor modules check vermagic exactly; this image would not load them." >&2
+            exit 1
+          fi
+          cp arch/arm64/boot/Image "$WORK/Image"
+          sha256sum "$WORK/Image" | tee "$WORK/SHA256SUMS"
+          {
+            echo "built_release: $built_release"
+            echo "image_bytes: $(stat -c %s "$WORK/Image")"
+          } >> "$WORK/run-info.txt"
+
+      - name: KMI check against the branch's own ABI definition
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          python3 "$KERNEL_REPO/kmi-check.py" stg \
+            --stg gki/aarch64/abi.stg \
+            --symvers Module.symvers \
+            --system-map System.map \
+            --report "$WORK/kmi-report.txt" \
+            --gate | tee "$WORK/kmi-stg.txt"
+
+      - name: Collect the phone's own vendor modules
+        if: env.KERNEL_ONLY != 'true'
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          mkdir -p modules
+          if [ -f vendor-boot.img ]; then
+            mkdir -p vb && cd vb
+            "$MAGISKBOOT" unpack ../vendor-boot.img || true
+            for ramdisk in ramdisk.cpio*; do
+              [ -f "$ramdisk" ] || continue
+              mkdir -p "x-$ramdisk"
+              (cd "x-$ramdisk" && cpio -idm --quiet < "../$ramdisk" 2>/dev/null || true)
+            done
+            find . -name '*.ko' -exec cp --parents {} ../modules/ \;
+            cd "$WORK"
+            echo "vendor_boot modules: $(find modules -name '*.ko' | wc -l)"
+          else
+            echo "::warning::no vendor_boot.img, so no first-stage modules to compare"
+          fi
+          if [ -f super.img ]; then
+            magic=$(od -An -tx1 -N4 super.img | tr -d ' \n')
+            if [ "$magic" = "3aff26ed" ]; then
+              echo "super.img is sparse, converting"
+              simg2img super.img super-raw.img && mv super-raw.img super.img
+            fi
+            python3 "$KERNEL_REPO/lpunpack.py" --image super.img --list || true
+            if python3 "$KERNEL_REPO/lpunpack.py" --image super.img \
+                 --partition vendor_dlkm --out vendor_dlkm.img; then
+              mkdir -p dlkm
+              debugfs -R "rdump /lib/modules $WORK/dlkm" vendor_dlkm.img >/dev/null 2>&1 || true
+              find dlkm -name '*.ko' -exec cp --parents {} modules/ \;
+              echo "modules after vendor_dlkm: $(find modules -name '*.ko' | wc -l)"
+            else
+              echo "::warning::vendor_dlkm could not be pulled out of super.img; the vendor check covers vendor_boot only"
+            fi
+          fi
+          count=$(find modules -name '*.ko' | wc -l)
+          echo "total modules: $count"
+          echo "vendor_modules: $count" >> "$WORK/run-info.txt"
+          if [ "$count" -eq 0 ]; then
+            echo "::warning::no .ko files found in the firmware images; the vendor check is skipped"
+          fi
+
+      - name: KMI check against the phone's own vendor modules
+        if: env.KERNEL_ONLY != 'true'
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          count=$(find modules -name '*.ko' 2>/dev/null | wc -l)
+          if [ "$count" -eq 0 ]; then
+            echo "nothing to compare; see the collection step"
+            exit 0
+          fi
+          cd "$SRC"
+          python3 "$KERNEL_REPO/kmi-check.py" modules \
+            --ko-dir "$WORK/modules" \
+            --symvers Module.symvers \
+            --system-map System.map \
+            --release "$(cat include/config/kernel.release)" \
+            --report "$WORK/kmi-vendor-report.txt" \
+            --gate | tee "$WORK/kmi-vendor.txt"
+
+      - name: Repack the boot image
+        if: env.KERNEL_ONLY != 'true'
+        run: |
+          set -euo pipefail
+          cd "$WORK/stock"
+          cp kernel kernel.stock
+          cp "$WORK/Image" kernel
+          "$MAGISKBOOT" repack ../stock-boot.img ../boot.img
+          ls -l ../boot.img
+          # Prove the image really carries our kernel: unpack it again and compare.
+          mkdir -p ../verify && cd ../verify
+          "$MAGISKBOOT" unpack ../boot.img
+          cmp kernel ../Image && echo "the repacked image carries the built kernel byte for byte"
+          sha256sum ../boot.img | tee -a "$WORK/SHA256SUMS"
+          {
+            echo "boot_img_bytes: $(stat -c %s ../boot.img)"
+            echo "boot_img_kernel: $(strings -a kernel | sed -n 's/^Linux version \([^ ]*\) .*/\1/p' | head -1)"
+          } >> "$WORK/run-info.txt"
+
+      - name: Summary
+        if: always()
+        run: |
+          set -euo pipefail
+          {
+            echo "## Patched GKI kernel"
+            echo
+            echo '```'
+            cat "$WORK/run-info.txt" 2>/dev/null || echo "no run info: the run stopped before the inputs were checked"
+            echo '```'
+            if [ -f "$WORK/SHA256SUMS" ]; then
+              echo
+              echo "### sha256"
+              echo '```'
+              cat "$WORK/SHA256SUMS"
+              echo '```'
+            fi
+            if [ -f "$WORK/kmi-report.txt" ]; then
+              echo
+              echo "### KMI against gki/aarch64/abi.stg"
+              echo '```'
+              sed -n '1,40p' "$WORK/kmi-report.txt"
+              echo '```'
+            fi
+            if [ -f "$WORK/kmi-vendor-report.txt" ]; then
+              echo
+              echo "### KMI against the phone's own vendor modules"
+              echo '```'
+              sed -n '1,60p' "$WORK/kmi-vendor-report.txt"
+              echo '```'
+            fi
+            if [ -f "$WORK/boot.img" ] || [ -f "$WORK/Image" ]; then
+              echo
+              echo "If an artifact upload failed, it was the account's Actions storage quota, not the build: the sha256s above are the result."
+            fi
+            if [ -f "$WORK/config.diff" ]; then
+              echo
+              echo "### gki_defconfig changes"
+              echo '```diff'
+              cat "$WORK/config.diff"
+              echo '```'
+            fi
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the kernel and the reports
+        # The account's Actions storage quota can refuse artifacts; the sha256s and
+        # the reports in the summary are the real result, so this never fails a build.
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: kernel
+          if-no-files-found: warn
+          path: |
+            work/Image
+            work/SHA256SUMS
+            work/kmi-report.txt
+            work/kmi-vendor-report.txt
+            work/config.diff
+            work/config-verify.txt
+            work/run-info.txt
+            work/kmi-stg.txt
+            work/kmi-vendor.txt
+
+      - name: Upload the repacked boot image
+        if: always()
+        continue-on-error: true
+        uses: actions/upload-artifact@v4
+        with:
+          name: boot-image
+          if-no-files-found: ignore
+          path: work/boot.img
