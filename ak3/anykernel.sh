@@ -1,0 +1,162 @@
+### AnyKernel3 Ramdisk Mod Script
+## for the serenity kernel built by .github/workflows/kernel-patched.yml
+##
+## Flashes the kernel into the running slot's boot partition and nothing else:
+## init_boot (ramdisk, KernelSU) and vendor_boot are only read, to be backed up.
+## Nothing is written until all three backups are on /sdcard and verified.
+
+### AnyKernel setup
+# global properties
+properties() { '
+kernel.string=GKI 6.18 with the Droidspaces options, for serenity
+do.devicecheck=1
+do.modules=0
+do.systemless=0
+do.cleanup=1
+do.cleanuponabort=0
+device.name1=serenity
+device.name2=missi
+device.name3=
+device.name4=
+device.name5=
+supported.versions=
+supported.patchlevels=
+supported.vendorpatchlevels=
+'; } # end properties
+
+
+### AnyKernel install
+## boot files attributes
+boot_attributes() {
+set_perm_recursive 0 0 755 644 $RAMDISK/*;
+set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+} # end attributes
+
+# boot shell variables
+# BLOCK=boot and never auto: auto lists init_boot first on devices that have one,
+# and on this phone init_boot holds the ramdisk and KernelSU, not the kernel.
+BLOCK=boot;
+IS_SLOT_DEVICE=1;
+SLOT_SELECT=active; # the slot that is running, never the inactive OTA target
+RAMDISK_COMPRESSION=auto;
+PATCH_VBMETA_FLAG=auto; # leave the boot header's own flags alone
+
+# import functions/variables and setup patching - see for reference (DO NOT REMOVE)
+. tools/ak3-core.sh;
+
+byname=/dev/block/bootdevice/by-name;
+[ -d "$byname" ] || byname=/dev/block/by-name;
+backup_root=/sdcard/ak3-backup-$(date +%Y%m%d-%H%M%S);
+expected_release=$(cat "$AKHOME/kernel-release.txt" 2>/dev/null);
+
+partition_bytes() { # <device>
+  blockdev --getsize64 "$1" 2>/dev/null && return 0;
+  local sz;
+  sz=$(blockdev --getsz "$1" 2>/dev/null) || return 1;
+  echo $((sz * 512));
+}
+
+release_of() { # <file>
+  {
+    strings "$1" 2>/dev/null || "$BIN/busybox" strings "$1" 2>/dev/null || cat "$1";
+  } | grep -a -m1 -o 'Linux version [^ ]*' | sed 's/^Linux version //';
+}
+
+check_sdcard() {
+  ui_print " " "checking /sdcard";
+  if ! ( : > /sdcard/.ak3-write-test ) 2>/dev/null; then
+    ui_print " " "/sdcard is not writable, trying to mount /data";
+    mount /data 2>/dev/null || mount -o rw /data 2>/dev/null;
+    ( : > /sdcard/.ak3-write-test ) 2>/dev/null \
+      || abort " " "/sdcard is not writable, so the backup cannot be written. Nothing has been flashed.";
+  fi;
+  rm -f /sdcard/.ak3-write-test;
+}
+
+backup_partition() { # <partition name> <label>
+  local dev size out got sum osum;
+  dev=$byname/$1$SLOT;
+  [ -e "$dev" ] || abort " " "cannot find $1$SLOT at $dev. Nothing has been flashed.";
+  size=$(partition_bytes "$dev") || abort " " "cannot read the size of $dev. Nothing has been flashed.";
+  out=$backup_root/$2$SLOT.img;
+  ui_print " " "backing up $1$SLOT ($((size / 1048576)) MB) -> $out";
+  dd if="$dev" of="$out" bs=1048576 2>/dev/null \
+    || abort " " "the backup of $1$SLOT failed. Nothing has been flashed.";
+  got=$(wc -c < "$out" | tr -d ' ');
+  [ "$got" = "$size" ] \
+    || abort " " "the backup of $1$SLOT is $got bytes and the partition is $size. Nothing has been flashed.";
+  sum=""; osum="";
+  if command -v sha256sum >/dev/null 2>&1; then
+    sum=$(sha256sum "$dev" | cut -d' ' -f1);
+    osum=$(sha256sum "$out" | cut -d' ' -f1);
+    [ "$sum" = "$osum" ] \
+      || abort " " "the backup of $1$SLOT does not hash to the partition. Nothing has been flashed.";
+  fi;
+  echo "$1$SLOT $dev $size sha256=$sum $out" >> "$backup_root/MANIFEST.txt";
+  sync;
+}
+
+# boot install
+# split_boot, not dump_boot: this boot image has no ramdisk to unpack or repack, the
+# ramdisk lives in init_boot, and dump_boot aborts when it finds none.
+split_boot;
+
+image_release=$(release_of "$AKHOME/Image");
+ui_print " " "kernel in this zip: ${image_release:-unknown}";
+if [ "$expected_release" ]; then
+  ui_print " " "zip built for:     $expected_release";
+  [ "$image_release" = "$expected_release" ] \
+    || abort " " "the Image in this zip is ${image_release:-unreadable} but the zip says $expected_release. Nothing has been flashed.";
+fi;
+
+check_sdcard;
+
+# work out the space before writing anything
+need=0;
+for part in boot init_boot vendor_boot; do
+  dev=$byname/$part$SLOT;
+  [ -e "$dev" ] || abort " " "cannot find $part$SLOT at $dev. Nothing has been flashed.";
+  size=$(partition_bytes "$dev") || abort " " "cannot read the size of $dev. Nothing has been flashed.";
+  need=$((need + size));
+done;
+avail_kb=$(df -k /sdcard 2>/dev/null | awk 'NR==2 {print $4}');
+[ "$avail_kb" ] || abort " " "cannot read the free space on /sdcard. Nothing has been flashed.";
+need_kb=$((need / 1024 + 65536));
+ui_print " " "backup needs $((need_kb / 1024)) MB, /sdcard has $((avail_kb / 1024)) MB free";
+[ "$avail_kb" -gt "$need_kb" ] \
+  || abort " " "not enough free space on /sdcard for the backup. Nothing has been flashed.";
+
+mkdir -p "$backup_root" || abort " " "cannot create $backup_root. Nothing has been flashed.";
+echo "# backup taken $(date -u +%Y-%m-%dT%H:%M:%SZ) from slot $SLOT" > "$backup_root/MANIFEST.txt";
+echo "# kernel being flashed: ${image_release:-unknown}" >> "$backup_root/MANIFEST.txt";
+
+backup_partition boot boot;
+backup_partition init_boot init_boot;
+backup_partition vendor_boot vendor_boot;
+ui_print " " "backup complete: $backup_root";
+
+before_release=$(release_of "$SPLITIMG/kernel");
+ui_print " " "boot$SLOT before: ${before_release:-unknown}";
+
+flash_boot;
+
+after_release="";
+if dd if="$BLOCK" of="$AKHOME/readback.img" bs=1048576 2>/dev/null; then
+  mkdir -p "$AKHOME/verify";
+  if ( cd "$AKHOME/verify" && "$BIN/magiskboot" unpack -h "$AKHOME/readback.img" >/dev/null 2>&1 ); then
+    after_release=$(release_of "$AKHOME/verify/kernel");
+  fi;
+fi;
+rm -rf "$AKHOME/readback.img" "$AKHOME/verify";
+
+ui_print " " "---- summary";
+ui_print " " "slot:      $SLOT";
+ui_print " " "written:   $BLOCK";
+ui_print " " "before:    ${before_release:-unknown}";
+ui_print " " "after:     ${after_release:-unknown}";
+ui_print " " "backup:    $backup_root";
+ui_print " " "init_boot and vendor_boot were read for the backup and not written";
+if [ "$after_release" ] && [ "$image_release" ] && [ "$after_release" != "$image_release" ]; then
+  ui_print " " "WARNING: boot$SLOT now reports $after_release, not $image_release. Restore from $backup_root.";
+fi;
+## end boot install

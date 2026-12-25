@@ -79,6 +79,10 @@ the phone's own files.
     and the input's sha256 must still match what it was.
 14. **Uploads** the kernel, the boot image and every report, and puts the sha256s,
     the config diff and the ABI verdicts in the run summary.
+15. **Builds the flash zip** for OrangeFox: an AnyKernel3 zip carrying that `Image`,
+    which backs up `boot`, `init_boot` and `vendor_boot` to `/sdcard` before it
+    writes anything, then writes the running slot's boot partition only and prints
+    the release string before and after. Its sha256 and size go in the summary.
 
 ## Where the phone's modules come from
 
@@ -116,6 +120,35 @@ One patch is required for GKI 6.12 and newer and it is in `patches/`:
 page names are for other kernels: the `below-kernel-6.12` variants are for 5.4 to
 6.6, `002` is 5.10 and older, the two `non-GKI` patches are for 3.18 to 4.19, and the
 systemd and raw-socket backports are for 4.9, 4.14, 4.19 and 5.4. None apply here.
+
+A second patch, `002.export-ipc-ns-symbols.patch`, exports `init_ipc_ns` and
+`put_ipc_ns`. `drivers/android/binder/rust_binderfs.c` compares against the first and
+drops a reference with the second, but only when `CONFIG_IPC_NS` is on. Stock GKI
+leaves `CONFIG_IPC_NS` off, so nothing ever needed them exported; turning it on for
+Droidspaces makes the Rust binder module need both, and modpost stops the build with
+`undefined`. Two `EXPORT_SYMBOL_GPL` lines fix that and change nothing else.
+
+## The flash zip
+
+The run builds `serenity-kernel-<release>.zip` with AnyKernel3, pinned to
+`osm0sis/AnyKernel3@41f04bdb`, holding the `Image` it just built and
+`ak3/anykernel.sh`. It is meant for OrangeFox.
+
+It detects the running slot from `androidboot.slot_suffix` and never targets the
+inactive one, dumps the boot image with `split_boot` rather than `dump_boot` because
+this boot image has no ramdisk to unpack, and refuses to continue if the release
+string inside the zip's `Image` is not the one the zip was built for. Then it backs up
+`boot`, `init_boot` and `vendor_boot` for that slot to
+`/sdcard/ak3-backup-<timestamp>/`, checking each copy's size and, where `sha256sum`
+exists, its hash against the partition, and aborting before anything is written if a
+backup fails or `/sdcard` has no room for all three. Only then does it repack and
+flash, and afterwards it reads the partition back and prints the release string it now
+carries next to the one it had before.
+
+`BLOCK=boot`, never `auto`: AK3's auto list tries `init_boot` first on devices that
+have one, and on this phone `init_boot` holds the ramdisk and KernelSU. `vendor_boot`
+is read for the backup and never written, and the zip contains no `vendor_dlkm`,
+`system_dlkm` or `dtbo` file, so AK3's generic flash path has nothing to act on.
 
 ## Provenance
 

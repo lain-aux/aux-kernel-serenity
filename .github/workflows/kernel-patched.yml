@@ -232,7 +232,7 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             libelf-dev libssl-dev bc bison flex cpio kmod rsync patch \
-            zstd lz4 dwarves python3 unzip curl ca-certificates file e2fsprogs xxd \
+            zstd lz4 dwarves python3 unzip zip curl ca-certificates file e2fsprogs xxd \
             libdw-dev
           sudo apt-get install -y --no-install-recommends android-sdk-libsparse-utils || \
             echo "::warning::simg2img not available; a sparse super image would be skipped"
@@ -469,6 +469,22 @@ jobs:
             fi
           } >> "$WORK/run-info.txt"
 
+      - name: Export the IPC namespace symbols a module needs
+        # drivers/android/binder/rust_binderfs.c compares against init_ipc_ns and drops
+        # a reference with put_ipc_ns. With CONFIG_IPC_NS off, as in stock GKI, that
+        # code is not compiled in; turning IPC_NS on for Droidspaces makes the Rust
+        # binder module need both symbols, and the tree exports neither, so modpost
+        # fails with "undefined". Two EXPORT_SYMBOL_GPL lines, and nothing else.
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          patch -p1 --batch --forward < "$KERNEL_REPO/patches/002.export-ipc-ns-symbols.patch"
+          grep -q '^EXPORT_SYMBOL_GPL(init_ipc_ns);' ipc/msgutil.c \
+            || { echo "::error::init_ipc_ns is not exported"; exit 1; }
+          grep -q '^EXPORT_SYMBOL_GPL(put_ipc_ns);' ipc/namespace.c \
+            || { echo "::error::put_ipc_ns is not exported"; exit 1; }
+          echo "exported init_ipc_ns and put_ipc_ns for modules"
+
       - name: Apply the kABI patch
         # Only for the fallback path: a gki_defconfig base has SYSVIPC off, and turning
         # it on unpatched moves struct task_struct. With the phone's own config it is
@@ -632,6 +648,10 @@ jobs:
               raise SystemExit(
                   "no KMI symbols found in the tree: refusing to write an empty ABI symbol list"
               )
+          # Two symbols this build exports for its own Rust binder module and that no
+          # in-tree user names until CONFIG_IPC_NS is on. Listed explicitly so the trim
+          # step cannot drop them whatever it decides about in-tree module references.
+          symbols.update({"init_ipc_ns", "put_ipc_ns"})
           pathlib.Path("abi_symbollist.raw").write_text("\n".join(sorted(symbols)) + "\n")
           print(f"abi_symbollist.raw: {len(symbols)} symbols from {source}")
 
@@ -891,6 +911,42 @@ jobs:
             echo "repack_verified: kernel, header fields, ramdisk and dtb match the stock image"
           } >> "$WORK/run-info.txt"
 
+      - name: Build the AnyKernel3 flash zip
+        # Only from an Image that passed every check above. The zip flashes the kernel
+        # into the running slot's boot partition and backs up boot, init_boot and
+        # vendor_boot to /sdcard before it writes anything; see ak3/anykernel.sh.
+        env:
+          AK3_REV: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          [ -f Image ] || { echo "::error::there is no Image to package"; exit 1; }
+          curl -fsSL --retry 3 --retry-delay 5 -o ak3.tar.gz \
+            "https://github.com/osm0sis/AnyKernel3/archive/$AK3_REV.tar.gz"
+          rm -rf ak3
+          mkdir -p ak3
+          tar -xzf ak3.tar.gz -C ak3 --strip-components=1
+          rm -f ak3.tar.gz
+          rm -rf ak3/.github
+          cp "$KERNEL_REPO/ak3/anykernel.sh" ak3/anykernel.sh
+          cp Image ak3/Image
+          release=$(strings Image | grep -m1 'Linux version' | sed 's/^Linux version //' | cut -d' ' -f1)
+          [ "$release" ] || { echo "::error::cannot read a kernel release out of Image"; exit 1; }
+          echo "$release" > ak3/kernel-release.txt
+          zip_name="serenity-kernel-$release.zip"
+          ( cd ak3 && zip -qr9 "../$zip_name" . )
+          zip_sha=$(sha256sum "$zip_name" | cut -d' ' -f1)
+          zip_size=$(stat -c %s "$zip_name")
+          echo "anykernel zip: $zip_name, $zip_size bytes, sha256 $zip_sha"
+          {
+            echo "anykernel_zip: $zip_name"
+            echo "anykernel_zip_sha256: $zip_sha"
+            echo "anykernel_zip_size: $zip_size bytes"
+            echo "anykernel_ak3_rev: osm0sis/AnyKernel3@$AK3_REV"
+            echo "anykernel_writes: boot\$SLOT only; init_boot and vendor_boot are read for the backup, never written"
+            echo "anykernel_backup: /sdcard/ak3-backup-<timestamp>/{boot,init_boot,vendor_boot}<slot>.img plus MANIFEST.txt"
+          } >> "$WORK/run-info.txt"
+
       - name: Summary
         if: always()
         run: |
@@ -967,6 +1023,7 @@ jobs:
             work/unpack-new.log
             work/repack.log
             work/stock-boot.sha256
+            work/serenity-kernel-*.zip
 
       - name: Upload the repacked boot image
         if: always()
