@@ -80,9 +80,9 @@ the phone's own files.
 14. **Uploads** the kernel, the boot image and every report, and puts the sha256s,
     the config diff and the ABI verdicts in the run summary.
 15. **Builds the flash zip** for OrangeFox: an AnyKernel3 zip carrying that `Image`,
-    which backs up `boot`, `init_boot` and `vendor_boot` to `/sdcard` before it
-    writes anything, then writes the running slot's boot partition only and prints
-    the release string before and after. Its sha256 and size go in the summary.
+    which backs up `boot` and `init_boot` to `/sdcard` before it writes anything, then
+    writes the running slot's boot partition only and prints the release string before
+    and after. Its sha256 and size go in the summary.
 
 ## Where the phone's modules come from
 
@@ -138,17 +138,19 @@ It detects the running slot from `androidboot.slot_suffix` and never targets the
 inactive one, dumps the boot image with `split_boot` rather than `dump_boot` because
 this boot image has no ramdisk to unpack, and refuses to continue if the release
 string inside the zip's `Image` is not the one the zip was built for. Then it backs up
-`boot`, `init_boot` and `vendor_boot` for that slot to
-`/sdcard/ak3-backup-<timestamp>/`, checking each copy's size and, where `sha256sum`
-exists, its hash against the partition, and aborting before anything is written if a
-backup fails or `/sdcard` has no room for all three. Only then does it repack and
-flash, and afterwards it reads the partition back and prints the release string it now
-carries next to the one it had before.
+`boot` and `init_boot` for that slot to `/sdcard/ak3-backup-<timestamp>/`, checking
+each copy's size and, where `sha256sum` exists, its hash against the partition, and
+aborting before anything is written if a backup fails or `/sdcard` has no room for
+both. `init_boot` is copied because it is what carries KernelSU and it is worth having
+a copy while this is being tried. Only then does it repack and flash, and afterwards
+it reads the partition back and prints the release string it now carries next to the
+one it had before.
 
 `BLOCK=boot`, never `auto`: AK3's auto list tries `init_boot` first on devices that
 have one, and on this phone `init_boot` holds the ramdisk and KernelSU. `vendor_boot`
-is read for the backup and never written, and the zip contains no `vendor_dlkm`,
-`system_dlkm` or `dtbo` file, so AK3's generic flash path has nothing to act on.
+is not backed up and not written, because the zip never touches it, and the zip
+contains no `vendor_dlkm`, `system_dlkm` or `dtbo` file, so AK3's generic flash path
+has nothing to act on.
 
 ## Provenance
 

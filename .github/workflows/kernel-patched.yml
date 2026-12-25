@@ -943,8 +943,9 @@ jobs:
             echo "anykernel_zip_sha256: $zip_sha"
             echo "anykernel_zip_size: $zip_size bytes"
             echo "anykernel_ak3_rev: osm0sis/AnyKernel3@$AK3_REV"
-            echo "anykernel_writes: boot\$SLOT only; init_boot and vendor_boot are read for the backup, never written"
-            echo "anykernel_backup: /sdcard/ak3-backup-<timestamp>/{boot,init_boot,vendor_boot}<slot>.img plus MANIFEST.txt"
+            echo "anykernel_writes: boot\$SLOT only"
+            echo "anykernel_backup: /sdcard/ak3-backup-<timestamp>/{boot,init_boot}<slot>.img plus MANIFEST.txt"
+            echo "anykernel_untouched: init_boot is backed up and never written; vendor_boot is neither backed up nor written"
           } >> "$WORK/run-info.txt"
 
       - name: Summary

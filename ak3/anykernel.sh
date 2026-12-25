@@ -1,9 +1,10 @@
 ### AnyKernel3 Ramdisk Mod Script
 ## for the serenity kernel built by .github/workflows/kernel-patched.yml
 ##
-## Flashes the kernel into the running slot's boot partition and nothing else:
-## init_boot (ramdisk, KernelSU) and vendor_boot are only read, to be backed up.
-## Nothing is written until all three backups are on /sdcard and verified.
+## Flashes the kernel into the running slot's boot partition and nothing else.
+## Before writing, it backs up that boot partition and init_boot (the ramdisk, which
+## carries KernelSU) to /sdcard and verifies both copies. vendor_boot is never read
+## and never written, so it is not backed up either.
 
 ### AnyKernel setup
 # global properties
@@ -113,7 +114,7 @@ check_sdcard;
 
 # work out the space before writing anything
 need=0;
-for part in boot init_boot vendor_boot; do
+for part in boot init_boot; do
   dev=$byname/$part$SLOT;
   [ -e "$dev" ] || abort " " "cannot find $part$SLOT at $dev. Nothing has been flashed.";
   size=$(partition_bytes "$dev") || abort " " "cannot read the size of $dev. Nothing has been flashed.";
@@ -132,7 +133,6 @@ echo "# kernel being flashed: ${image_release:-unknown}" >> "$backup_root/MANIFE
 
 backup_partition boot boot;
 backup_partition init_boot init_boot;
-backup_partition vendor_boot vendor_boot;
 ui_print " " "backup complete: $backup_root";
 
 before_release=$(release_of "$SPLITIMG/kernel");
@@ -155,7 +155,8 @@ ui_print " " "written:   $BLOCK";
 ui_print " " "before:    ${before_release:-unknown}";
 ui_print " " "after:     ${after_release:-unknown}";
 ui_print " " "backup:    $backup_root";
-ui_print " " "init_boot and vendor_boot were read for the backup and not written";
+ui_print " " "init_boot was backed up and not written";
+ui_print " " "vendor_boot was not backed up and not written: this zip never touches it";
 if [ "$after_release" ] && [ "$image_release" ] && [ "$after_release" != "$image_release" ]; then
   ui_print " " "WARNING: boot$SLOT now reports $after_release, not $image_release. Restore from $backup_root.";
 fi;
