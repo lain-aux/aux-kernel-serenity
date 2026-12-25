@@ -102,26 +102,141 @@ jobs:
           } > "$WORK/run-info.txt"
           cat "$WORK/run-info.txt"
 
+      # The compiler and the Rust toolchain are the ones this kernel's own branch
+      # pins: bazel/constants.scl in the tree names CLANG_VERSION=r584948c and
+      # RUSTC_VERSION=1.91.1.p3. clang-r584948c is in platform/prebuilts/clang/host/
+      # linux-x86 and 1.91.1.p3 is in platform/prebuilts/rust-toolchain/linux-x86, both
+      # on main-kernel-2026, and bindgen comes from platform/prebuilts/clang-tools.
+      # Each is fetched from that repo's exact commit rather than a branch head, so
+      # the pin cannot move under the build. All three are cached, so only the first
+      # run pays for the download.
+      - name: Restore the pinned toolchains
+        id: tc
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            toolchain/clang
+            toolchain/rust
+            toolchain/clang-tools
+          key: aosp-toolchain-clang-r584948c-rust-1.91.1.p3-bindgen-v1
+
+      - name: Fetch the pinned toolchains
+        if: steps.tc.outputs.cache-hit != 'true'
+        env:
+          CLANG_REV: 4a7d0a5e443c27d8f68fbd46abfab464e1355a69
+          RUST_REV: bd37566402c8fca6bededdd4932cd33cc4baa3ab
+          CLANG_TOOLS_REV: 4155cb466dcd9b53c6f873829c53aa6f905449dd
+        run: |
+          set -euo pipefail
+          TC="$KERNEL_REPO/toolchain"
+          mkdir -p "$TC"
+          fetch() { # url, tarball, destination, label
+            echo "--- $4"
+            curl -fL --retry 3 --retry-delay 5 --max-time 3600 -o "$2" "$1"
+            echo "$4: tarball $(stat -c %s "$2") bytes"
+            mkdir -p "$3"
+            tar -xzf "$2" -C "$3"
+            rm -f "$2"
+            echo "$4: $(du -sh "$3" | cut -f1) on disk"
+          }
+          fetch "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$CLANG_REV/clang-r584948c.tar.gz" \
+                "$RUNNER_TEMP/clang.tar.gz" "$TC/clang" "clang-r584948c"
+          fetch "https://android.googlesource.com/platform/prebuilts/rust-toolchain/linux-x86/+archive/$RUST_REV/1.91.1.p3.tar.gz" \
+                "$RUNNER_TEMP/rust.tar.gz" "$TC/rust" "rust 1.91.1.p3"
+          fetch "https://android.googlesource.com/platform/prebuilts/clang-tools/+archive/$CLANG_TOOLS_REV/linux-x86.tar.gz" \
+                "$RUNNER_TEMP/clang-tools.tar.gz" "$TC/clang-tools" "clang-tools"
+
+      - name: Cache the pinned toolchains
+        if: steps.tc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            toolchain/clang
+            toolchain/rust
+            toolchain/clang-tools
+          key: ${{ steps.tc.outputs.cache-primary-key }}
+
+      # Fails here, before the compile, if any of them is not the pinned version, will
+      # not run, or cannot build Rust modules. The Rust check is the one that matters
+      # most: kbuild builds the `core` crate from source and silently drops
+      # CONFIG_RUST when the toolchain does not ship that source, which is exactly
+      # what an earlier version of this workflow did with the runner's rustup.
+      - name: Check the pinned toolchains
+        run: |
+          set -euo pipefail
+          TC="$KERNEL_REPO/toolchain"
+          clang="$TC/clang/bin/clang"
+          rustc="$TC/rust/bin/rustc"
+          bindgen="$TC/clang-tools/bin/bindgen"
+          for tool in "$clang" "$TC/clang/bin/ld.lld" "$rustc" "$bindgen"; do
+            [ -x "$tool" ] || { echo "::error::$tool is missing from the toolchain"; exit 1; }
+          done
+          # The prebuilt binaries normally find their own libraries; if they do not,
+          # the toolchain's lib directory is where those libraries are.
+          libs="$TC/clang/lib:$TC/rust/lib"
+          if ! clang_out=$("$clang" --version 2>&1); then
+            export LD_LIBRARY_PATH="$libs:${LD_LIBRARY_PATH:-}"
+            clang_out=$("$clang" --version 2>&1) || { echo "::error::clang will not run: $clang_out"; exit 1; }
+            echo "LD_LIBRARY_PATH=$libs" >> "$GITHUB_ENV"
+          fi
+          echo "$clang_out" | head -2
+          echo "$clang_out" | grep -q 'based on r584948c' \
+            || { echo "::error::this clang is not r584948c, the version this kernel's branch pins"; exit 1; }
+          if ! rustc_v=$("$rustc" --version 2>&1); then
+            export LD_LIBRARY_PATH="$libs:${LD_LIBRARY_PATH:-}"
+            rustc_v=$("$rustc" --version 2>&1) || { echo "::error::rustc will not run: $rustc_v"; exit 1; }
+            echo "LD_LIBRARY_PATH=$libs" >> "$GITHUB_ENV"
+          fi
+          echo "$rustc_v"
+          case "$rustc_v" in
+            "rustc 1.91.1"*) ;;
+            *) echo "::error::this rustc is not 1.91.1.p3, the version this kernel's branch pins"; exit 1 ;;
+          esac
+          rustc_llvm=$("$rustc" --version --verbose | sed -n 's/^LLVM version: //p')
+          bindgen_v=$("$bindgen" --version 2>&1) || { echo "::error::bindgen will not run: $bindgen_v"; exit 1; }
+          echo "$bindgen_v"
+          python3 - "$bindgen_v" <<'PY'
+          import re, sys
+          m = re.search(r"(\d+)\.(\d+)\.(\d+)", sys.argv[1])
+          if not m:
+              sys.exit("cannot read a bindgen version from %r" % sys.argv[1])
+          version = tuple(int(x) for x in m.groups())
+          if version < (0, 65, 1):
+              sys.exit("bindgen %s is below the kernel's minimum 0.65.1" % sys.argv[1])
+          if version < (0, 69, 5):
+              print("::warning::bindgen below 0.69.5 with libclang 19.1 or newer")
+          PY
+          # kbuild builds the `core` crate from the toolchain's own source; without it
+          # CONFIG_RUST is dropped without an error.
+          sysroot=$("$rustc" --print sysroot)
+          [ -f "$sysroot/lib/rustlib/src/rust/library/core/src/lib.rs" ] \
+            || { echo "::error::no core source at $sysroot/lib/rustlib/src/rust/library, so kbuild would drop CONFIG_RUST"; exit 1; }
+          {
+            echo "PATH=$TC/clang/bin:$TC/rust/bin:$TC/clang-tools/bin:$PATH"
+            echo "LLVM=1"
+            echo "BINDGEN=$bindgen"
+            echo "LIBCLANG_PATH=$TC/clang/lib"
+            echo "RUSTC=$rustc"
+          } >> "$GITHUB_ENV"
+          {
+            echo "toolchain_clang: $(echo "$clang_out" | head -1)"
+            echo "toolchain_rustc: $rustc_v, LLVM $rustc_llvm"
+            echo "toolchain_bindgen: $bindgen_v"
+            echo "toolchain_pin: clang-r584948c @ 4a7d0a5, rust 1.91.1.p3 @ bd37566, bindgen from clang-tools @ 4155cb4"
+            echo "toolchain_on_disk: clang $(du -sh "$TC/clang" | cut -f1), rust $(du -sh "$TC/rust" | cut -f1), bindgen $(du -sh "$TC/clang-tools" | cut -f1)"
+          } >> "$WORK/run-info.txt"
+
       - name: Toolchain
         run: |
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            clang lld llvm libelf-dev libssl-dev bc bison flex cpio kmod rsync patch \
+            libelf-dev libssl-dev bc bison flex cpio kmod rsync patch \
             zstd lz4 dwarves python3 unzip curl ca-certificates file e2fsprogs xxd \
-            bindgen libclang-dev libdw-dev
+            libdw-dev
           sudo apt-get install -y --no-install-recommends android-sdk-libsparse-utils || \
             echo "::warning::simg2img not available; a sparse super image would be skipped"
-          clang --version | head -2
-          bindgen --version || echo "::warning::no bindgen: kconfig will drop CONFIG_RUST"
-          if command -v ld.lld >/dev/null; then
-            echo "LLVM=1" >> "$GITHUB_ENV"
-          elif command -v ld.lld-18 >/dev/null; then
-            echo "LLVM=-18" >> "$GITHUB_ENV"
-          else
-            echo "::error::no ld.lld found, kbuild cannot link with LLVM"
-            exit 1
-          fi
+          pahole --version || echo "::warning::no pahole, kconfig will drop CONFIG_DEBUG_INFO_BTF"
           # magiskboot unpacks boot and vendor_boot headers v0 to v4 and decompresses
           # the kernel whatever it was compressed with.
           cd "$WORK"
@@ -134,9 +249,9 @@ jobs:
           rm -f magisk.apk
           echo "MAGISKBOOT=$WORK/magiskboot/libmagiskboot.so" >> "$GITHUB_ENV"
 
-      # CONFIG_RUST is in the phone's kernel, and its rust binder hooks are part of
-      # the exported symbol set, so the toolchain has to be there or kconfig drops it.
-      - uses: dtolnay/rust-toolchain@stable
+      # No rustup step: CONFIG_RUST is in the phone's kernel and its rust binder hooks
+      # are part of the exported symbol set, so the Rust toolchain is the pinned AOSP
+      # one above, which ships the `core` source kbuild builds against.
 
       - name: Fetch the pinned GKI commit
         run: |
@@ -174,6 +289,17 @@ jobs:
             echo "source_subject: $subject"
             echo "tree_version: $tree_release"
           } >> "$WORK/run-info.txt"
+
+      # kbuild's own test of the toolchain it is about to use, against the real tree,
+      # before the firmware download and the compile. It fails the run if rustc,
+      # bindgen or the `core` source is not what the tree needs.
+      - name: Check the toolchain against the tree
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          make -s ARCH=arm64 LLVM="$LLVM" rustavailable
+          echo "rustavailable: the tree accepts this toolchain"
+          echo "rust_available: kbuild's own rustavailable check passed" >> "$WORK/run-info.txt"
 
       - name: Work out the cache key
         if: env.BOOT_URL == ''
@@ -412,15 +538,26 @@ jobs:
           # and page size changes struct layouts, so the wrong one is an ABI break.
           grep -qx 'CONFIG_ARM64_4K_PAGES=y' .config \
             || { echo "::error::this build is not a 4K-page kernel; the phone's is"; exit 1; }
-          # Rust, BTF and sched_ext carry exported symbols, so kconfig dropping them
-          # changes the ABI. Reported loudly rather than fatal: the check against the
-          # phone's own modules decides whether it matters.
+          # Rust, BTF and sched_ext are in the phone's kernel and each carries exported
+          # symbols, so kconfig dropping one means part of the compile was skipped and
+          # the symbol set changes. That is a failed build, not a warning.
+          dropped=()
           for opt in CONFIG_RUST CONFIG_DEBUG_INFO_BTF CONFIG_SCHED_CLASS_EXT; do
             if grep -qx "$opt=y" "$WORK/base.config" && ! grep -qx "$opt=y" .config; then
-              echo "::warning::$opt was on in the base config and kconfig dropped it; the exported symbol set changes"
-              echo "dropped_from_base: $opt" >> "$WORK/run-info.txt"
+              dropped+=("$opt")
             fi
           done
+          if [ "${#dropped[@]}" -gt 0 ]; then
+            echo "::error::kconfig dropped ${dropped[*]} from the phone's config; this build would skip part of the compile"
+            echo "dropped_from_base: ${dropped[*]}" >> "$WORK/run-info.txt"
+            echo "--- kbuild's own toolchain check"
+            make ARCH=arm64 LLVM="$LLVM" rustavailable 2>&1 | tail -30 || true
+            echo "--- pahole"
+            pahole --version 2>&1 || echo "no pahole"
+            echo "--- what kconfig left"
+            grep -E '^(CONFIG_RUST|CONFIG_DEBUG_INFO_BTF|CONFIG_SCHED_CLASS_EXT|CONFIG_BPF_SYSCALL|CONFIG_DEBUG_INFO)=' .config || true
+            exit 1
+          fi
           # Module signing matters for the vendor modules: without FORCE the kernel
           # loads modules whose signature it cannot check, so nothing needs re-signing.
           if grep -qx 'CONFIG_MODULE_SIG_FORCE=y' "$WORK/base.config"; then

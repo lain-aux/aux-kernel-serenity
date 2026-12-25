@@ -14,58 +14,70 @@ the phone's own files.
 
 1. **Checks the inputs.** No boot image and no firmware package, or an empty pin,
    ends the run immediately.
-2. **Fetches the pinned commit** (`f8ee977e062b` by default). googlesource will not
+2. **Installs the toolchains the kernel's own branch pins.** `bazel/constants.scl` in
+   the tree names `CLANG_VERSION=r584948c` and `RUSTC_VERSION=1.91.1.p3`, so the run
+   takes `clang-r584948c` from `platform/prebuilts/clang/host/linux-x86`, `1.91.1.p3`
+   from `platform/prebuilts/rust-toolchain/linux-x86` and `bindgen` from
+   `platform/prebuilts/clang-tools`, each from that repository's exact commit on
+   `main-kernel-2026` rather than a branch head, so the pin cannot move under the
+   build. All three are cached. The run stops before compiling if any of them is not
+   that version, will not run, or cannot build Rust modules: kbuild builds the `core`
+   crate from the toolchain's own source, and an earlier version of this workflow
+   silently lost `CONFIG_RUST` because the runner's rustup had no `rust-src`. After
+   the tree is fetched, kbuild's own `rustavailable` check runs against it.
+3. **Fetches the pinned commit** (`f8ee977e062b` by default). googlesource will not
    serve an arbitrary commit as a ref, so the tree comes from Gitiles' own archive
    of that commit: the API is asked what the pin resolves to, the archive is that
    exact SHA, and a pin that resolves to anything else fails the run.
-3. **Gets the stock images**, and caches them. The first run downloads the firmware
+4. **Gets the stock images**, and caches them. The first run downloads the firmware
    package and pulls out `boot.img`, `vendor_boot.img` and the vendor modules out of
    `super.img`; those three are then cached under a key derived from the firmware
    URL, so later runs skip the 5 GB download entirely and the firmware is only a
    fallback when the cache misses. Nothing proprietary goes into a repository: the
    cache is the repository's own Actions cache.
-4. **Reads two things out of the stock kernel**: its release string, and the config
+5. **Reads two things out of the stock kernel**: its release string, and the config
    it was built with (`CONFIG_IKCONFIG=y`, so `scripts/extract-ikconfig` gets it).
    The release string must match the pinned tree's version, and `CONFIG_LOCALVERSION`
    is set so the built kernel's release is byte-identical to the phone's: vendor
    modules are checked against vermagic exactly, so a different suffix means none of
    them load.
-5. **Applies the kABI patch only on the fallback path.** With the phone's config,
+6. **Applies the kABI patch only on the fallback path.** With the phone's config,
    `CONFIG_SYSVIPC` is already on and the patch would move `struct task_struct` away
    from the phone's layout. With a `gki_defconfig` base it is required, because
    turning SYSVIPC on unpatched moves the same struct.
-6. **Configures** from that base, merging `gki-fragment.conf`, then re-checks the
+7. **Configures** from that base, merging `gki-fragment.conf`, then re-checks the
    built `.config`: every requested option must be there, the kernel must be 4K-page
    like the phone's, and Rust, BTF and sched_ext must survive if the base had them,
-   because dropping any of them changes the exported symbol set.
-7. **Builds** `Image` and modules. Modules are built for one reason: `Module.symvers`,
+   because dropping any of them changes the exported symbol set. A dropped one now
+   fails the run instead of warning: it means part of the compile was skipped.
+8. **Builds** `Image` and modules. Modules are built for one reason: `Module.symvers`,
    the crc table the ABI check compares against, is only written when modules are
    built.
-8. **Checks the ABI twice.** Against Google's `gki/aarch64/abi.stg`, informational:
+9. **Checks the ABI twice.** Against Google's `gki/aarch64/abi.stg`, informational:
    that reference is Google's defconfig, which leaves SYSVIPC, IPC_NS and PID_NS off
    while the phone's kernel has them on, so divergence there is expected. Against the
    phone's own modules, which is the gate: every symbol they import must still be
    exported with a matching crc, their vermagic must match the kernel release, and
    symbols they provide for each other are not counted against the build.
-9. **Checks the KernelSU module's imports** against `ksun/kernelsu-lkm.txt`, which
+10. **Checks the KernelSU module's imports** against `ksun/kernelsu-lkm.txt`, which
    lists the 227 symbols the module in his init_boot imports, extracted from that
    module with `readelf`. `ksuinit` loads it and rewrites its vermagic at load time,
    so vermagic is not what decides whether root survives a flash; every one of those
    symbols still being exported is. The module itself is not committed. The check
    fails if the manifest is missing, empty or truncated, rather than passing on
    nothing, and it reports rather than fails the build.
-10. **Guards the stock boot image** before touching it: its sha256 is recorded, its
+11. **Guards the stock boot image** before touching it: its sha256 is recorded, its
     kernel banner has to be the stock release, and an image that already carries
     KernelSU, ksuinit or an `init.real` is refused. A repack that starts from an
     already patched image produces a plausible, wrong file.
-11. **Repacks** with magiskboot, which rebuilds the image from the unpacked tree and
+12. **Repacks** with magiskboot, which rebuilds the image from the unpacked tree and
     keeps the page size, header version, addresses, dtb and ramdisk compression it
     read. The stock image is never written to: the output is a new file.
-12. **Verifies the repack** by unpacking its own output: the kernel must be byte for
+13. **Verifies the repack** by unpacking its own output: the kernel must be byte for
     byte the build, every header field magiskboot reports must be unchanged except
     `KERNEL_SZ` and `CHECKSUM`, every other file must be identical to the stock one,
     and the input's sha256 must still match what it was.
-13. **Uploads** the kernel, the boot image and every report, and puts the sha256s,
+14. **Uploads** the kernel, the boot image and every report, and puts the sha256s,
     the config diff and the ABI verdicts in the run summary.
 
 ## Where the phone's modules come from
