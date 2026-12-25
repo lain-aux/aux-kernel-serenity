@@ -1,40 +1,56 @@
 # Patched GKI kernel for the phone
 
-The workflow in `.github/workflows/kernel-patched.yml` builds a GKI kernel with the
-options Droidspaces needs, checks that the kernel ABI is still intact, and repacks
-the phone's own stock boot image with it.
+`.github/workflows/kernel-patched.yml` builds a GKI kernel with the options
+Droidspaces needs, checks that the kernel ABI is still intact, and repacks the
+phone's own stock boot image with it.
 
-It is deliberately strict about two things it cannot know: which boot image to
-repack, and which GKI ref the phone's kernel was built from. Both are inputs, and a
-run with either missing stops before it builds anything.
+The kernel source is pinned to one commit, and the stock boot image, vendor_boot
+and vendor_dlkm come out of the official firmware package for the phone's own
+build. Nothing about the phone is guessed: the release string, the vermagic and
+the module list the kernel has to satisfy are all read from the phone's own files.
 
 ## What it does, in order
 
-1. **Refuses to guess.** BBG enabled, or no boot image and no `kernel_only`, ends
-   the run immediately with the reason.
-2. **Fetches the GKI tree** (`android17-6.18` by default, from
-   `android.googlesource.com/kernel/common`), optionally pinned to a tag or commit.
+1. **Checks the inputs.** No boot image and no firmware package, or an empty pin,
+   ends the run immediately.
+2. **Fetches the pinned commit** (`f8ee977e062b` by default) from
+   `android17-6.18`, and fails if the checkout is not that commit.
 3. **Applies the kABI patch** `patches/001.GKI-6.12-or-above-fix_sysvipc_kabi.patch`.
    Step 1 of the Droidspaces guide: without it, enabling `CONFIG_SYSVIPC` moves
    `struct task_struct` and the phone bootloops when the vendor modules refuse to
-   load. The step verifies both halves of the patch landed.
-4. **Reads the phone's kernel version from its own boot image** and sets
+   load. Both halves of the patch are verified in the tree.
+4. **Downloads the firmware package** and pulls out `boot.img`,
+   `vendor_boot.img` and `super.img`. The package is the one Xiaomi publishes for
+   A17.0.5.0.XGWMIXM; `boot_image_url` overrides the boot image if a copy is
+   already to hand.
+5. **Reads the release string from the stock kernel** and sets
    `CONFIG_LOCALVERSION` so the built kernel's release string is byte-identical to
    the stock one. Vendor modules are checked against vermagic exactly, so a
-   different suffix means none of them load. If the tree and the phone disagree on
-   the version, the run stops and says to pin `gki_ref`.
-5. **Configures** `arch/arm64/configs/gki_defconfig` in place with
+   different suffix means none of them load. If the pinned commit and the phone
+   disagree, the run stops and says so.
+6. **Configures** `arch/arm64/configs/gki_defconfig` in place with
    `gki-fragment.conf`, as the guide requires, then re-checks the built `.config`
    and fails if kconfig dropped anything that was asked for.
-6. **Builds** `Image` with clang and lld.
-7. **Checks the KMI** twice: against the branch's own `gki/aarch64/abi.stg`, and,
-   when a `vendor_boot_url` is given, against the `__versions` and vermagic of the
-   modules already on the phone. That second check is the one that decides whether
-   this kernel boots.
-8. **Repacks** the stock boot image with magiskboot, then unpacks its own output
+7. **Builds** `Image` with clang and lld.
+8. **Checks the KMI** twice: against the branch's own `gki/aarch64/abi.stg`, and
+   against the phone's own modules, whose `__versions` and vermagic are compared
+   with the build. The second check is the one that decides whether it boots.
+9. **Repacks** the stock boot image with magiskboot, then unpacks its own output
    and compares the kernel byte for byte with the build before uploading it.
-9. **Uploads** the kernel, the boot image and every report, and puts the sha256s,
-   the config diff and the KMI verdict in the run summary.
+10. **Uploads** the kernel, the boot image and every report, and puts the sha256s,
+    the config diff and the KMI verdict in the run summary.
+
+## Where the phone's modules come from
+
+`vendor_boot.img` unpacks to a ramdisk with the first-stage modules. The rest are
+in `vendor_dlkm`, which is a logical partition inside `super.img`:
+`lpunpack.py` reads the LP metadata, copies the partition's extents out, refuses
+to hand back anything that is not an ext4 or f2fs image, and `debugfs` extracts
+`/lib/modules` from it without mounting. A sparse super image is converted with
+`simg2img` first.
+
+If the super image cannot be read, that is reported and the check falls back to
+the vendor_boot modules rather than failing the run.
 
 ## What is in the config
 
@@ -55,21 +71,8 @@ Two options are deliberately absent: `CONFIG_CFS_BANDWIDTH` and
 working.
 
 The build also turns off Rust, KASAN and debug info by default. Those are
-build-only knobs: they change no exported symbol, and they keep a first run inside
-the runner's time and disk. `debug_info: true` keeps DWARF and BTF.
-
-## BBG is a placeholder
-
-Two projects share the name:
-
-- **LSM_BBG**, "Baseband-guard" ([vc-teahouse/Baseband-guard](https://github.com/vc-teahouse/Baseband-guard)):
-  an in-tree LSM that blocks writes to the baseband, bootloader and other critical
-  partitions. A kernel patch, so it can go into this build.
-- **veez21's BBG**: a Magisk module, userspace. It cannot be merged into a kernel
-  or a boot image.
-
-Nothing is written for either. `enable_bbg: true` stops the run and asks which one
-is meant.
+build-only knobs: they change no exported symbol, and they keep a run inside the
+runner's time and disk. `debug_info: true` keeps DWARF and BTF.
 
 ## Provenance
 
@@ -78,31 +81,21 @@ is meant.
   `Documentation/Kernel-Configuration.md` and
   `Documentation/resources/kernel-patches/GKI/kernel-6.12/`. The patch file is
   copied verbatim; the option list is GPL-2.0, Copyright (C) 2026 ravindu644.
-- The patch applies to `android17-6.18` with an offset of 15 lines and no rejected
-  hunks (checked against the branch's `include/linux/sched.h`).
+- `lpunpack.py` follows the LP metadata layout in AOSP
+  `system/core/fs_mgr/liblp/include/liblp/metadata_format.h`.
+- Firmware package: Xiaomi's own build for `serenity`, A17.0.5.0.XGWMIXM,
+  published on `cdnorg.d.miui.com`.
 
 ## Running it
 
 From the Actions tab, or:
 
 ```sh
-gh workflow run kernel-patched.yml \
-  -f gki_branch=android17-6.18 \
-  -f boot_image_url=https://github.com/auroxion/ZygOS-DroidSpaces/releases/download/<tag>/boot.img
+gh workflow run kernel-patched.yml
 ```
 
-For a kernel and a KMI result with no boot image yet:
+A kernel and a KMI result with no firmware download:
 
 ```sh
 gh workflow run kernel-patched.yml -f kernel_only=true
 ```
-
-## Still needed from the user
-
-- The stock `boot.img` (from his own firmware, A17.0.5.0.XGWMIXM), as a release
-  asset or any direct URL.
-- Confirmation of the exact GKI ref his kernel came from, if the branch head is not
-  it. The run reports both version strings when they disagree.
-- Which BBG he means.
-- Optionally the stock `vendor_boot` or `vendor_dlkm`, which turns the KMI check
-  from "matches Google's GKI" into "matches the modules on his phone".
