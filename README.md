@@ -13,9 +13,12 @@ the module list the kernel has to satisfy are all read from the phone's own file
 
 1. **Checks the inputs.** No boot image and no firmware package, or an empty pin,
    ends the run immediately.
-2. **Fetches the pinned commit** (`f8ee977e062b` by default) from
-   `android17-6.18`, and fails if the checkout is not that commit.
-3. **Applies the kABI patch** `patches/001.GKI-6.12-or-above-fix_sysvipc_kabi.patch`.
+2. **Fetches the pinned commit** (`f8ee977e062b` by default). googlesource will
+   not serve an arbitrary commit as a ref, so the tree comes from Gitiles' own
+   archive of that commit: the API is asked what the pin resolves to, the archive
+   is that exact SHA, and a pin that resolves to anything else fails the run.
+3. **Applies the kABI patch** `patches/001.GKI-6.12-or-above-fix_sysvipc_kabi.patch`
+   with `patch -p1`, which tolerates the line drift between branches.
    Step 1 of the Droidspaces guide: without it, enabling `CONFIG_SYSVIPC` moves
    `struct task_struct` and the phone bootloops when the vendor modules refuse to
    load. Both halves of the patch are verified in the tree.
