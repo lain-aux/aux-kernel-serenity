@@ -236,13 +236,30 @@ def read_versions(ko, tmpdir, index):
 
 
 def vermagic(ko):
+    """modinfo when it is there, the .modinfo section itself when it is not: the
+    vermagic has to be read, not assumed absent, because a gate that silently
+    skips it passes every module."""
     try:
         out = subprocess.run(
             ["modinfo", "-F", "vermagic", ko], capture_output=True, text=True, check=True
         ).stdout.strip()
-    except (subprocess.CalledProcessError, FileNotFoundError):
+        if out:
+            return out
+    except (subprocess.CalledProcessError, OSError):
+        pass
+    try:
+        dump = subprocess.run(
+            ["readelf", "-p", ".modinfo", ko], capture_output=True, text=True, check=True
+        ).stdout
+    except (subprocess.CalledProcessError, OSError):
         return ""
-    return out
+    for line in dump.splitlines():
+        if "]" not in line:
+            continue
+        item = line.split("]", 1)[1].strip()
+        if item.startswith("vermagic="):
+            return item[len("vermagic="):].strip()
+    return ""
 
 
 def module_exports(ko):
@@ -263,7 +280,53 @@ def module_exports(ko):
     return names
 
 
-def check_modules(ko_dir, built, release, out, exported=None):
+def undefined_symbols(ko):
+    """Every symbol a module imports: readelf marks them UND in the symbol table."""
+    try:
+        out = subprocess.run(
+            ["readelf", "-sW", ko], capture_output=True, text=True, check=True
+        ).stdout
+    except (subprocess.CalledProcessError, FileNotFoundError) as exc:
+        print(f"readelf failed on {ko}: {exc}", file=sys.stderr)
+        return set()
+    names = set()
+    for line in out.splitlines():
+        parts = line.split()
+        if "UND" not in parts:
+            continue
+        idx = parts.index("UND")
+        if idx + 1 >= len(parts):
+            continue
+        name = parts[idx + 1].split("@", 1)[0]
+        if name:
+            names.add(name)
+    return names
+
+
+def parse_manifest(path):
+    """A symbol manifest: `key: value` header lines, then `symbols:`, then one symbol
+    per line. Blank lines and # comments are ignored."""
+    meta = {}
+    symbols = []
+    in_symbols = False
+    with open(path, encoding="utf-8", errors="replace") as fh:
+        for line in fh:
+            text = line.strip()
+            if not text or text.startswith("#"):
+                continue
+            if not in_symbols:
+                if text == "symbols:":
+                    in_symbols = True
+                    continue
+                if ":" in text:
+                    key, value = text.split(":", 1)
+                    meta[key.strip()] = value.strip()
+                continue
+            symbols.append(text)
+    return meta, symbols
+
+
+def check_modules(ko_dir, built, release, out, exported=None, skip_vermagic=False):
     kos = []
     for root, _dirs, files in os.walk(ko_dir):
         for name in sorted(files):
@@ -294,20 +357,53 @@ def check_modules(ko_dir, built, release, out, exported=None):
     else:
         out(f"\nvermagic: every module matches the kernel release {release or '(not given)'}")
 
+    if bad_vermagic and skip_vermagic:
+        out("\nthese mismatches are not counted as failures here (--skip-vermagic):")
+        out("  a module loaded by a shim that rewrites its vermagic at load time is not")
+        out("  gated by it, so only the symbols it imports decide whether it loads")
+
+    # A vermagic mismatch is a load failure for a vendor module, which nothing
+    # rewrites, and only a warning for a module a shim loads and repatches.
+    magic_failures = [] if skip_vermagic else [b[0] for b in bad_vermagic]
+
     imported = {}
     provided = set()
+    unversioned = {}
     for index, ko in enumerate(kos):
         provided |= module_exports(ko)
         entries = read_versions(ko, "/tmp", index)
         if entries is None:
-            out(f"  {os.path.basename(ko)}: no __versions section (built without MODVERSIONS?)")
+            # No crc table at all. That is not "nothing to check": every symbol
+            # the module imports still has to be exported, or the load fails with
+            # "Unknown symbol".
+            names = undefined_symbols(ko)
+            unversioned[os.path.basename(ko)] = names
+            out(
+                f"  {os.path.basename(ko)}: no __versions section, "
+                f"{len(names)} imports checked for presence only"
+            )
             continue
         for name, absolute, relative in entries:
             imported.setdefault(name, []).append((absolute, relative))
 
+    unversioned_missing = []
+    if unversioned:
+        out("\nmodules with no version information (presence check only):")
+        exported_names = exported or set()
+        for base, names in sorted(unversioned.items()):
+            # Exported is enough to load: a symbol with a __ksymtab entry but no crc
+            # in Module.symvers is still resolvable by name.
+            miss = sorted(
+                n for n in names if n not in built and n not in provided and n not in exported_names
+            )
+            out(f"  {base}: {len(names)} imports, {len(miss)} missing from this build")
+            for name in miss[:200]:
+                out(f"    MISSING: {name}")
+            unversioned_missing.extend(miss)
+
     if not imported:
         out("\nno symbol versions to compare")
-        return [], [b[0] for b in bad_vermagic]
+        return unversioned_missing, magic_failures
 
     absolute_ref = {name: values[0][0] for name, values in imported.items()}
     relative_ref = {name: values[0][1] for name, values in imported.items()}
@@ -323,9 +419,9 @@ def check_modules(ko_dir, built, release, out, exported=None):
 
     if len(relative_bad) < len(absolute_bad):
         out("\nverdict: the module crcs are relative (CONFIG_MODULE_REL_CRCS), that reading is the real one")
-        return relative_missing, relative_bad
+        return unversioned_missing + relative_missing, relative_bad + magic_failures
     out("\nverdict: the module crcs are absolute, that reading is the real one")
-    return absolute_missing, absolute_bad
+    return unversioned_missing + absolute_missing, absolute_bad + magic_failures
 
 
 def main():
@@ -346,6 +442,20 @@ def main():
     mods.add_argument("--report")
     mods.add_argument("--system-map", default="")
     mods.add_argument("--gate", action="store_true")
+    man = sub.add_parser("manifest", help="check the symbols a manifest lists")
+    man.add_argument("--manifest", required=True)
+    man.add_argument("--symvers", required=True)
+    man.add_argument("--system-map", default="")
+    man.add_argument("--vendor-ko-dir", default="")
+    man.add_argument("--release", default="")
+    man.add_argument("--report")
+    man.add_argument("--gate", action="store_true")
+
+    mods.add_argument(
+        "--skip-vermagic",
+        action="store_true",
+        help="report vermagic mismatches but do not fail on them (for a module a shim repatches at load)",
+    )
 
     args = ap.parse_args()
 
@@ -373,8 +483,54 @@ def main():
         if not reference:
             sys.exit(f"{args.stg} has no elf_symbol entries: wrong file?")
         missing, mismatched = compare(reference, built, f"GKI ABI definition {args.stg}", out, exported)
+    elif args.mode == "manifest":
+        if not os.path.exists(args.manifest):
+            sys.exit(f"{args.manifest} is missing: there is nothing to check")
+        meta, symbols = parse_manifest(args.manifest)
+        if not symbols:
+            sys.exit(f"{args.manifest} lists no symbols: refusing to pass on an empty manifest")
+        declared = meta.get("imports", "")
+        if declared.isdigit() and int(declared) != len(symbols):
+            sys.exit(
+                f"{args.manifest} declares {declared} imports but lists {len(symbols)} symbols: "
+                "the manifest is truncated"
+            )
+        provided = set()
+        if args.vendor_ko_dir and os.path.isdir(args.vendor_ko_dir):
+            for root, _dirs, files in os.walk(args.vendor_ko_dir):
+                for name in sorted(files):
+                    if name.endswith(".ko"):
+                        provided |= module_exports(os.path.join(root, name))
+        exported_names = exported or set()
+        out(f"manifest: {args.manifest}")
+        for key in ("module", "vermagic"):
+            if meta.get(key):
+                out(f"  {key}: {meta[key]}")
+        if meta.get("vermagic") and args.release:
+            built_against = meta["vermagic"].split(" ", 1)[0]
+            if built_against != args.release:
+                out(f"  note: the module was built against {built_against}, this kernel is {args.release}")
+                out("  note: a shim rewrites its vermagic at load, so that difference is informational")
+        missing = sorted(
+            n for n in symbols if n not in built and n not in exported_names and n not in provided
+        )
+        out(f"\nsymbols in the manifest: {len(symbols)}")
+        out(f"exported by this build  : {len(symbols) - len(missing)}")
+        out(f"missing from this build : {len(missing)}")
+        if missing:
+            out("\nMISSING (the module cannot load against this kernel):")
+            for name in missing[:200]:
+                out(f"  {name}")
+        mismatched = []
     else:
-        missing, mismatched = check_modules(args.ko_dir, built, args.release, out, exported)
+        missing, mismatched = check_modules(
+            args.ko_dir,
+            built,
+            args.release,
+            out,
+            exported,
+            skip_vermagic=getattr(args, "skip_vermagic", False),
+        )
 
     if args.report:
         with open(args.report, "w", encoding="utf-8") as fh:

@@ -47,10 +47,26 @@ the phone's own files.
    phone's own modules, which is the gate: every symbol they import must still be
    exported with a matching crc, their vermagic must match the kernel release, and
    symbols they provide for each other are not counted against the build.
-9. **Repacks** the stock boot image with magiskboot, then unpacks its own output and
-   compares the kernel byte for byte with the build before uploading it.
-10. **Uploads** the kernel, the boot image and every report, and puts the sha256s,
-    the config diff and both ABI verdicts in the run summary.
+9. **Checks the KernelSU module's imports** against `ksun/kernelsu-lkm.txt`, which
+   lists the 227 symbols the module in his init_boot imports, extracted from that
+   module with `readelf`. `ksuinit` loads it and rewrites its vermagic at load time,
+   so vermagic is not what decides whether root survives a flash; every one of those
+   symbols still being exported is. The module itself is not committed. The check
+   fails if the manifest is missing, empty or truncated, rather than passing on
+   nothing, and it reports rather than fails the build.
+10. **Guards the stock boot image** before touching it: its sha256 is recorded, its
+    kernel banner has to be the stock release, and an image that already carries
+    KernelSU, ksuinit or an `init.real` is refused. A repack that starts from an
+    already patched image produces a plausible, wrong file.
+11. **Repacks** with magiskboot, which rebuilds the image from the unpacked tree and
+    keeps the page size, header version, addresses, dtb and ramdisk compression it
+    read. The stock image is never written to: the output is a new file.
+12. **Verifies the repack** by unpacking its own output: the kernel must be byte for
+    byte the build, every header field magiskboot reports must be unchanged except
+    `KERNEL_SZ` and `CHECKSUM`, every other file must be identical to the stock one,
+    and the input's sha256 must still match what it was.
+13. **Uploads** the kernel, the boot image and every report, and puts the sha256s,
+    the config diff and the ABI verdicts in the run summary.
 
 ## Where the phone's modules come from
 

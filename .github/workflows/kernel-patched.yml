@@ -23,6 +23,7 @@ on:
       - 'lpunpack.py'
       - 'apply-config.py'
       - 'patches/**'
+      - 'ksun/**'
   workflow_dispatch:
     inputs:
       gki_ref:
@@ -292,7 +293,7 @@ jobs:
           set -euo pipefail
           cd "$WORK"
           mkdir -p stock && cd stock
-          "$MAGISKBOOT" unpack ../stock-boot.img
+          "$MAGISKBOOT" unpack ../stock-boot.img 2>&1 | tee "$WORK/unpack-stock.log"
           ls -l
           stock_release=$(strings -a kernel | sed -n 's/^Linux version \([^ ]*\) .*/\1/p' | head -1)
           [ -n "$stock_release" ] || { echo "::error::no Linux version banner in the stock kernel"; exit 1; }
@@ -410,6 +411,14 @@ jobs:
           else
             echo "module_signature: MODULE_SIG set, FORCE not set, so unsigned modules load if vermagic and crcs match" >> "$WORK/run-info.txt"
           fi
+          # A module that carries no crc table at all is a different question from a
+          # module whose crcs disagree, and 6.18 answers it differently depending on
+          # how the kernel was built: with extended modversions the kernel warns and
+          # loads it, with plain modversions it needs CONFIG_MODULE_FORCE_LOAD. Which
+          # one this is decides how to read the KernelSU module check below.
+          echo "module_versions: $(grep -E '^CONFIG_MODVERSIONS=' .config || echo 'CONFIG_MODVERSIONS not set')" >> "$WORK/run-info.txt"
+          echo "extended_modversions: $(grep -E '^CONFIG_EXTENDED_MODVERSIONS=' .config || echo 'CONFIG_EXTENDED_MODVERSIONS not set')" >> "$WORK/run-info.txt"
+          echo "force_load: $(grep -E '^CONFIG_MODULE_FORCE_LOAD=' .config || echo 'CONFIG_MODULE_FORCE_LOAD not set')" >> "$WORK/run-info.txt"
 
       - name: Build the kernel
         run: |
@@ -481,6 +490,65 @@ jobs:
             --report "$WORK/kmi-vendor-report.txt" \
             --gate | tee "$WORK/kmi-vendor.txt"
 
+      - name: Check the KernelSU module's imports against the built kernel
+        # ksun/kernelsu-lkm.txt lists the symbols the module in his init_boot imports,
+        # extracted from that module. ksuinit loads it and rewrites its vermagic at load
+        # time, so vermagic is not what decides here; whether every one of those symbols
+        # is still exported is. One missing symbol fails the load with "Unknown symbol"
+        # and he boots without root. A manifest rather than the module itself: the same
+        # check without a binary in a public repository.
+        if: env.KERNEL_ONLY != 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          python3 "$KERNEL_REPO/kmi-check.py" manifest \
+            --manifest "$KERNEL_REPO/ksun/kernelsu-lkm.txt" \
+            --symvers Module.symvers \
+            --system-map System.map \
+            --vendor-ko-dir "$WORK/modules" \
+            --release "$(cat include/config/kernel.release)" \
+            --report "$WORK/kmi-ksun-report.txt" | tee "$WORK/kmi-ksun.txt"
+
+      - name: Guard the stock boot image before touching it
+        if: env.KERNEL_ONLY != 'true'
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          # The stock image is the only copy of his in this run and is never written
+          # to. A repack that starts from an already patched image produces a
+          # plausible, wrong file, so prove what this one is before using it.
+          sha256sum stock-boot.img > "$WORK/stock-boot.sha256"
+          cat "$WORK/stock-boot.sha256"
+          cd stock
+          banner=$(strings -a kernel | sed -n 's/^Linux version \([^ ]*\) .*/\1/p' | head -1)
+          echo "stock kernel banner: $banner"
+          [ "$banner" = "$STOCK_RELEASE" ] \
+            || { echo "::error::the stock image carries $banner, not the stock $STOCK_RELEASE; refusing to repack"; exit 1; }
+          # Same floor ksud enforces: below header v3 the layout is not the one this
+          # build assumes, and patching it would be guesswork.
+          header_ver=$(sed -n 's/^HEADER_VER *\[\([0-9]*\)\]$/\1/p' "$WORK/unpack-stock.log" | head -1)
+          echo "stock boot image header version: ${header_ver:-unknown}"
+          [ -n "$header_ver" ] || { echo "::error::could not read the boot image header version"; exit 1; }
+          [ "$header_ver" -ge 3 ] \
+            || { echo "::error::boot image header v$header_ver is below v3; refusing to repack"; exit 1; }
+          for marker in KernelSU kernelsu.ko ksuinit; do
+            if grep -qaF "$marker" kernel; then
+              echo "::error::the stock kernel already carries '$marker'; refusing to repack a patched image"
+              exit 1
+            fi
+          done
+          for f in ramdisk.cpio*; do
+            [ -f "$f" ] || continue
+            for marker in kernelsu.ko ksuinit init.real; do
+              if grep -qaF "$marker" "$f"; then
+                echo "::error::the stock ramdisk already carries '$marker'; refusing to repack a patched image"
+                exit 1
+              fi
+            done
+          done
+          echo "the stock image is unpatched and carries the stock kernel"
+
       - name: Repack the boot image
         if: env.KERNEL_ONLY != 'true'
         run: |
@@ -488,16 +556,56 @@ jobs:
           cd "$WORK/stock"
           cp kernel kernel.stock
           cp "$WORK/Image" kernel
-          "$MAGISKBOOT" repack ../stock-boot.img ../boot.img
+          # magiskboot rebuilds the image from the unpacked tree and keeps the page
+          # size, the header version, the addresses, the dtb and the ramdisk
+          # compression it read, which is the same guarantee ksud's patcher gives:
+          # nothing but the kernel moves.
+          "$MAGISKBOOT" repack ../stock-boot.img ../boot.img 2>&1 | tee "$WORK/repack.log"
           ls -l ../boot.img
-          # Prove the image really carries our kernel: unpack it again and compare.
-          mkdir -p ../verify && cd ../verify
-          "$MAGISKBOOT" unpack ../boot.img
-          cmp kernel ../Image && echo "the repacked image carries the built kernel byte for byte"
           sha256sum ../boot.img | tee -a "$WORK/SHA256SUMS"
+
+      - name: Verify the repacked image
+        if: env.KERNEL_ONLY != 'true'
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          # Read the produced image back rather than trusting the repack.
+          rm -rf verify && mkdir -p verify && cd verify
+          "$MAGISKBOOT" unpack ../boot.img 2>&1 | tee ../unpack-new.log
+          cmp kernel ../Image && echo "kernel: byte for byte the built Image"
+          # Every field magiskboot reports has to be what the stock image reported,
+          # except the two that legitimately change with a different kernel.
+          grep -E '^[A-Z_]+ +\[.*\]$' ../unpack-stock.log > ../stock-fields.txt || true
+          # magiskboot prints its report on stderr; an empty log here means the
+          # comparison below would check nothing and still pass, so refuse it.
+          [ -s ../stock-fields.txt ] \
+            || { echo "::error::no header fields in the stock unpack log; the comparison would check nothing"; exit 1; }
+          grep -q '^HEADER_VER ' ../stock-fields.txt \
+            || { echo "::error::the stock unpack log has no HEADER_VER"; exit 1; }
+          echo "fields compared: $(wc -l < ../stock-fields.txt)"
+          while IFS= read -r line; do
+            field=${line%% *}
+            case "$field" in KERNEL_SZ|CHECKSUM) continue ;; esac
+            new=$(grep -E "^$field +\[" ../unpack-new.log | head -1 || true)
+            if [ "$new" != "$line" ]; then
+              echo "::error::$field changed in the repack: stock [$line] repacked [$new]"
+              exit 1
+            fi
+          done < ../stock-fields.txt
+          echo "header: every field except KERNEL_SZ and CHECKSUM is unchanged"
+          # Everything that is not the kernel has to come back identical, and the
+          # ramdisk has to come back in the compression container it went in as.
+          while IFS= read -r f; do
+            case "$f" in kernel|kernel.stock) continue ;; esac
+            [ -e "../verify/$f" ] || { echo "::error::$f is missing from the repacked image"; exit 1; }
+            cmp "../stock/$f" "../verify/$f" || { echo "::error::$f changed in the repack"; exit 1; }
+          done < <(cd ../stock && find . -maxdepth 1 -type f -printf '%f\n' | sort)
+          echo "ramdisk, dtb and the rest: identical to the stock image"
+          (cd .. && sha256sum -c stock-boot.sha256)
           {
             echo "boot_img_bytes: $(stat -c %s ../boot.img)"
             echo "boot_img_kernel: $(strings -a kernel | sed -n 's/^Linux version \([^ ]*\) .*/\1/p' | head -1)"
+            echo "repack_verified: kernel, header fields, ramdisk and dtb match the stock image"
           } >> "$WORK/run-info.txt"
 
       - name: Summary
@@ -522,6 +630,13 @@ jobs:
               echo "### ABI against the phone's own vendor modules (the gate)"
               echo '```'
               sed -n '1,60p' "$WORK/kmi-vendor-report.txt"
+              echo '```'
+            fi
+            if [ -f "$WORK/kmi-ksun-report.txt" ]; then
+              echo
+              echo "### KernelSU module against this build (whether root survives the flash)"
+              echo '```'
+              sed -n '1,40p' "$WORK/kmi-ksun-report.txt"
               echo '```'
             fi
             if [ -f "$WORK/kmi-report.txt" ]; then
@@ -563,6 +678,12 @@ jobs:
             work/run-info.txt
             work/kmi-stg.txt
             work/kmi-vendor.txt
+            work/kmi-ksun-report.txt
+            work/kmi-ksun.txt
+            work/unpack-stock.log
+            work/unpack-new.log
+            work/repack.log
+            work/stock-boot.sha256
 
       - name: Upload the repacked boot image
         if: always()
