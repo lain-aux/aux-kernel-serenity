@@ -139,6 +139,14 @@ leaves `CONFIG_IPC_NS` off, so nothing ever needed them exported; turning it on 
 Droidspaces makes the Rust binder module need both, and modpost stops the build with
 `undefined`. Two `EXPORT_SYMBOL_GPL` lines fix that and change nothing else.
 
+A third patch, `003.export-for-the-kernelsu-module.patch`, adds `kernel/ksun-exports.c`.
+The KernelSU module in his init_boot imports 62 symbols that this tree does not export
+but his stock kernel does - `kallsyms_lookup_name`, `init_mm`, `filp_open`, `path_mount`,
+`ksys_unshare`, `__arm64_sys_close`, `__set_fixmap` and the SELinux internals - so
+without them ksuinit cannot load it and root is gone. The module carries a zero-length
+`__versions`, so only the names have to resolve, not crcs, which is why plain
+declarations in one file are enough.
+
 ## The flash zip
 
 The run builds `serenity-kernel-<release>.zip` with AnyKernel3, pinned to

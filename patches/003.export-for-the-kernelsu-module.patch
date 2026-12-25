@@ -1,0 +1,97 @@
+--- a/kernel/Makefile
++++ b/kernel/Makefile
+@@ -12,6 +12,8 @@
+ 	    notifier.o ksysfs.o cred.o reboot.o \
+ 	    async.o range.o smpboot.o ucount.o regset.o ksyms_common.o
+ 
++obj-y     += ksun-exports.o
++
+ obj-$(CONFIG_MULTIUSER) += groups.o
+ obj-$(CONFIG_VHOST_TASK) += vhost_task.o
+ 
+--- /dev/null
++++ b/kernel/ksun-exports.c
+@@ -0,0 +1,83 @@
++// SPDX-License-Identifier: GPL-2.0
++/*
++ * Symbols the KernelSU module in the phone's init_boot imports that this tree does
++ * not export.
++ *
++ * The phone's stock kernel exports every one of them - the same kernelsu.ko loads
++ * there today - so a kernel built without them costs root: ksuinit cannot load the
++ * module and falls back to init.real. They are exported here, in one place, rather
++ * than scattered next to their definitions.
++ *
++ * kernelsu.ko carries a zero-length __versions section, so the kernel checks only
++ * that each name resolves, never a crc, which is why plain declarations are enough
++ * and the types do not have to match the definitions.
++ */
++
++#include <linux/export.h>
++
++#define EXPORT_FOR_KSU(sym) \
++	extern char sym[]; \
++	EXPORT_SYMBOL(sym);
++
++EXPORT_FOR_KSU(__arm64_sys_close)
++EXPORT_FOR_KSU(__arm64_sys_setns)
++EXPORT_FOR_KSU(__hashtab_insert)
++EXPORT_FOR_KSU(__set_fixmap)
++EXPORT_FOR_KSU(__tracepoint_sys_enter)
++EXPORT_FOR_KSU(alloc_uid)
++EXPORT_FOR_KSU(avc_has_perm)
++EXPORT_FOR_KSU(avc_ss_reset)
++EXPORT_FOR_KSU(avtab_alloc)
++EXPORT_FOR_KSU(avtab_destroy)
++EXPORT_FOR_KSU(avtab_insert_nonunique)
++EXPORT_FOR_KSU(avtab_search_node)
++EXPORT_FOR_KSU(avtab_search_node_next)
++EXPORT_FOR_KSU(change_pid)
++EXPORT_FOR_KSU(cond_compute_av)
++EXPORT_FOR_KSU(copy_to_kernel_nofault)
++EXPORT_FOR_KSU(current_is_single_threaded)
++EXPORT_FOR_KSU(dcache_clean_inval_poc)
++EXPORT_FOR_KSU(dentry_open_nonotify)
++EXPORT_FOR_KSU(ebitmap_contains)
++EXPORT_FOR_KSU(ebitmap_destroy)
++EXPORT_FOR_KSU(ebitmap_equal)
++EXPORT_FOR_KSU(ebitmap_get_bit)
++EXPORT_FOR_KSU(ebitmap_set_bit)
++EXPORT_FOR_KSU(ext4_unregister_sysfs)
++EXPORT_FOR_KSU(free_pids)
++EXPORT_FOR_KSU(init_mm)
++EXPORT_FOR_KSU(kallsyms_lookup)
++EXPORT_FOR_KSU(kallsyms_lookup_name)
++EXPORT_FOR_KSU(kallsyms_lookup_size_offset)
++EXPORT_FOR_KSU(kallsyms_on_each_symbol)
++EXPORT_FOR_KSU(ksys_unshare)
++EXPORT_FOR_KSU(mls_compute_context_len)
++EXPORT_FOR_KSU(mls_context_to_sid)
++EXPORT_FOR_KSU(mls_sid_to_context)
++EXPORT_FOR_KSU(mntns_operations)
++EXPORT_FOR_KSU(ns_get_path)
++EXPORT_FOR_KSU(path_mount)
++EXPORT_FOR_KSU(path_umount)
++EXPORT_FOR_KSU(policydb_context_isvalid)
++EXPORT_FOR_KSU(policydb_destroy)
++EXPORT_FOR_KSU(policydb_filenametr_search)
++EXPORT_FOR_KSU(policydb_load_isids)
++EXPORT_FOR_KSU(policydb_read)
++EXPORT_FOR_KSU(policydb_write)
++EXPORT_FOR_KSU(seccomp_filter_release)
++EXPORT_FOR_KSU(security_bounded_transition)
++EXPORT_FOR_KSU(selinux_blob_sizes)
++EXPORT_FOR_KSU(selinux_state)
++EXPORT_FOR_KSU(selinux_status_update_policyload)
++EXPORT_FOR_KSU(selnl_notify_policyload)
++EXPORT_FOR_KSU(set_cred_ucounts)
++EXPORT_FOR_KSU(set_fs_pwd)
++EXPORT_FOR_KSU(sidtab_context_to_sid)
++EXPORT_FOR_KSU(sidtab_destroy)
++EXPORT_FOR_KSU(sidtab_search_entry)
++EXPORT_FOR_KSU(sidtab_sid2str_get)
++EXPORT_FOR_KSU(sidtab_sid2str_put)
++EXPORT_FOR_KSU(strncpy_from_user_nofault)
++EXPORT_FOR_KSU(symtab_insert)
++EXPORT_FOR_KSU(symtab_search)
++EXPORT_FOR_KSU(uts_sem)

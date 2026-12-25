@@ -323,7 +323,7 @@ jobs:
         if: env.BOOT_URL == ''
         run: |
           set -euo pipefail
-          key="serenity-stock-v4-$(printf '%s' "$FIRMWARE_URL" | sha256sum | cut -c1-12)"
+          key="serenity-stock-v5-$(printf '%s' "$FIRMWARE_URL" | sha256sum | cut -c1-12)"
           echo "CACHE_KEY=$key" >> "$GITHUB_ENV"
           echo "cache key: $key"
 
@@ -388,11 +388,17 @@ jobs:
           if [ -f vendor-boot.img ]; then
             mkdir -p vb && cd vb
             "$MAGISKBOOT" unpack ../vendor-boot.img || true
-            ls -l
-            for ramdisk in ramdisk.cpio*; do
+            ls -lR .
+            # A header v4 vendor_boot unpacks its ramdisk to vendor_ramdisk/<name>, a
+            # compressed cpio, not to ramdisk.cpio; both layouts are handled here.
+            for ramdisk in vendor_ramdisk/* ramdisk.cpio*; do
               [ -f "$ramdisk" ] || continue
-              mkdir -p "x-$ramdisk"
-              (cd "x-$ramdisk" && cpio -idm --quiet < "../$ramdisk" 2>/dev/null || true)
+              work="x-$(basename "$ramdisk")"
+              mkdir -p "$work"
+              if ! "$MAGISKBOOT" decompress "$ramdisk" "$work/ramdisk.cpio" >/dev/null 2>&1; then
+                cp "$ramdisk" "$work/ramdisk.cpio"
+              fi
+              (cd "$work" && cpio -idm --quiet < ramdisk.cpio 2>/dev/null || true)
             done
             find . -name '*.ko' -exec cp --parents {} ../modules/ \;
             cd "$WORK"
@@ -428,7 +434,10 @@ jobs:
           } >> "$WORK/run-info.txt"
 
       - name: Cache the stock images for the next run
+        # A cache entry cannot be overwritten, so saving again under a key that already
+        # exists fails; that must not take the run down with it.
         if: success() && env.BOOT_URL == '' && (steps.stock.outputs.cache-hit != 'true' || env.STOCK_NEED_EXTRACT == 'true')
+        continue-on-error: true
         uses: actions/cache/save@v4
         with:
           path: |
@@ -505,21 +514,32 @@ jobs:
             fi
           } >> "$WORK/run-info.txt"
 
-      - name: Export the IPC namespace symbols a module needs
-        # drivers/android/binder/rust_binderfs.c compares against init_ipc_ns and drops
-        # a reference with put_ipc_ns. With CONFIG_IPC_NS off, as in stock GKI, that
-        # code is not compiled in; turning IPC_NS on for Droidspaces makes the Rust
-        # binder module need both symbols, and the tree exports neither, so modpost
-        # fails with "undefined". Two EXPORT_SYMBOL_GPL lines, and nothing else.
+      - name: Export the symbols the phone's modules import
+        # Two things, both about symbols this tree does not export.
+        #
+        # 002: drivers/android/binder/rust_binderfs.c compares against init_ipc_ns and
+        # drops a reference with put_ipc_ns. With CONFIG_IPC_NS off, as in stock GKI,
+        # that code is not compiled in; turning IPC_NS on for Droidspaces makes the
+        # Rust binder module need both, and modpost stops the build.
+        #
+        # 003: the KernelSU module in the phone's init_boot imports 62 symbols that
+        # this tree does not export but the stock kernel does, so without them ksuinit
+        # cannot load the module and root is gone. They are exported from one file.
         run: |
           set -euo pipefail
           cd "$SRC"
           patch -p1 --batch --forward < "$KERNEL_REPO/patches/002.export-ipc-ns-symbols.patch"
+          patch -p1 --batch --forward < "$KERNEL_REPO/patches/003.export-for-the-kernelsu-module.patch"
           grep -q '^EXPORT_SYMBOL_GPL(init_ipc_ns);' ipc/msgutil.c \
             || { echo "::error::init_ipc_ns is not exported"; exit 1; }
           grep -q '^EXPORT_SYMBOL_GPL(put_ipc_ns);' ipc/namespace.c \
             || { echo "::error::put_ipc_ns is not exported"; exit 1; }
-          echo "exported init_ipc_ns and put_ipc_ns for modules"
+          grep -q 'ksun-exports.o' kernel/Makefile \
+            || { echo "::error::kernel/ksun-exports.c is not built"; exit 1; }
+          exported=$(grep -c '^EXPORT_FOR_KSU(' kernel/ksun-exports.c)
+          [ "$exported" -eq 62 ] \
+            || { echo "::error::kernel/ksun-exports.c exports $exported symbols, expected 62"; exit 1; }
+          echo "exported init_ipc_ns, put_ipc_ns and $exported KernelSU symbols"
 
       - name: Apply the kABI patch
         # Only for the fallback path: a gki_defconfig base has SYSVIPC off, and turning

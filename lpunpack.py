@@ -216,6 +216,9 @@ def main():
             for i in range(first, first + count):
                 num_sectors, target_type, target_data, target_source = extents[i]
                 length = num_sectors * SECTOR
+                if DEBUG:
+                    print(f"  extent {i}: {num_sectors} sectors, type {target_type}, "
+                          f"data {target_data}, source {target_source}")
                 if target_type == TARGET_LINEAR:
                     fh.seek(target_data * SECTOR)
                     remaining = length
@@ -234,6 +237,11 @@ def main():
                 else:
                     die(f"unsupported extent target type {target_type}")
 
+    if DEBUG:
+        size = os.path.getsize(out)
+        with open(out, "rb") as fh:
+            head = fh.read(64)
+        print(f"  wrote {size} bytes, first 64: {head.hex()}")
     if is_sparse(out):
         print(f"{out}: Android sparse image, converting with simg2img")
         unsparse(out)
