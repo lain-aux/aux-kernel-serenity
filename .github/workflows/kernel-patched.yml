@@ -305,7 +305,7 @@ jobs:
         if: env.BOOT_URL == ''
         run: |
           set -euo pipefail
-          key="serenity-stock-v3-$(printf '%s' "$FIRMWARE_URL" | sha256sum | cut -c1-12)"
+          key="serenity-stock-v4-$(printf '%s' "$FIRMWARE_URL" | sha256sum | cut -c1-12)"
           echo "CACHE_KEY=$key" >> "$GITHUB_ENV"
           echo "cache key: $key"
 
@@ -323,8 +323,25 @@ jobs:
             work/modules
           key: ${{ env.CACHE_KEY }}
 
+      # A cache entry can come back with the boot images but no modules, which makes
+      # the vendor ABI gate compare nothing and pass on nothing. Checked here so the
+      # firmware extraction runs whenever the modules are missing, cache hit or not.
+      - name: Check what the stock cache actually gave us
+        if: env.BOOT_URL == ''
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          modules=$(find modules -name '*.ko' 2>/dev/null | wc -l)
+          echo "modules from the cache: $modules"
+          if [ "$modules" -eq 0 ]; then
+            echo "STOCK_NEED_EXTRACT=true" >> "$GITHUB_ENV"
+            echo "::warning::the stock cache has no vendor modules; pulling them out of the firmware again"
+          else
+            echo "STOCK_NEED_EXTRACT=false" >> "$GITHUB_ENV"
+          fi
+
       - name: Stock images from the firmware package
-        if: env.BOOT_URL == '' && steps.stock.outputs.cache-hit != 'true'
+        if: env.BOOT_URL == '' && (steps.stock.outputs.cache-hit != 'true' || env.STOCK_NEED_EXTRACT == 'true')
         run: |
           set -euo pipefail
           cd "$WORK"
@@ -392,7 +409,7 @@ jobs:
           } >> "$WORK/run-info.txt"
 
       - name: Cache the stock images for the next run
-        if: success() && env.BOOT_URL == '' && steps.stock.outputs.cache-hit != 'true'
+        if: success() && env.BOOT_URL == '' && (steps.stock.outputs.cache-hit != 'true' || env.STOCK_NEED_EXTRACT == 'true')
         uses: actions/cache/save@v4
         with:
           path: |
@@ -615,8 +632,11 @@ jobs:
           set -euo pipefail
           cd "$SRC"
           python3 - <<'PY'
+          import os
           import pathlib
           import re
+          import shutil
+          import subprocess
 
           # 1. abi_symbollist.raw: the KMI symbol list, flattened. Module.symvers
           # depends on it through CONFIG_UNUSED_KSYMS_WHITELIST when the phone's
@@ -652,8 +672,41 @@ jobs:
           # in-tree user names until CONFIG_IPC_NS is on. Listed explicitly so the trim
           # step cannot drop them whatever it decides about in-tree module references.
           symbols.update({"init_ipc_ns", "put_ipc_ns"})
+
+          # Google's list is the GKI KMI, not the phone's: trimming drops every export
+          # that has no in-tree user, and the phone's own modules are out of tree. So
+          # keep what the KernelSU module imports and what every vendor module the
+          # stock images carry imports, or the kernel exports less than stock does.
+          kept_for_modules = set()
+          manifest = pathlib.Path(os.environ["KERNEL_REPO"]) / "ksun" / "kernelsu-lkm.txt"
+          ksun_count = 0
+          if manifest.is_file():
+              for line in manifest.read_text(errors="replace").splitlines():
+                  line = line.split("#")[0].strip()
+                  if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", line):
+                      kept_for_modules.add(line)
+              ksun_count = len(kept_for_modules)
+          modules_dir = pathlib.Path(os.environ["WORK"]) / "modules"
+          ko_files = sorted(modules_dir.rglob("*.ko")) if modules_dir.is_dir() else []
+          nm = shutil.which("llvm-nm") or shutil.which("nm")
+          vendor_imports = 0
+          if ko_files and nm:
+              before = len(kept_for_modules)
+              for ko in ko_files:
+                  result = subprocess.run([nm, "-u", str(ko)], capture_output=True, text=True)
+                  for line in result.stdout.splitlines():
+                      fields = line.split()
+                      if not fields:
+                          continue
+                      name = fields[-1]
+                      if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", name):
+                          kept_for_modules.add(name)
+              vendor_imports = len(kept_for_modules) - before
+          symbols |= kept_for_modules
           pathlib.Path("abi_symbollist.raw").write_text("\n".join(sorted(symbols)) + "\n")
           print(f"abi_symbollist.raw: {len(symbols)} symbols from {source}")
+          print(f"  of which {ksun_count} from the KernelSU manifest and {vendor_imports} "
+                f"imported by {len(ko_files)} vendor modules")
 
           # 2. protected_module_names_list: modpost wants it when the phone's config
           # sets CONFIG_MODULE_SIG_PROTECT_LIST. The list names signed modules whose

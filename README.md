@@ -113,6 +113,17 @@ KASAN and debug info to save time, and that was wrong: Rust and BTF carry export
 symbols (`RUST_BINDER_LAYOUT`, the `android_vh_rust_binder` hooks, sched_ext's
 symbols) and dropping them changes the ABI.
 
+## What the kernel exports
+
+The phone's config turns on `CONFIG_TRIM_UNUSED_KSYMS`, which drops every exported
+symbol that has no user inside the tree. The phone's modules are outside the tree, so
+the whitelist has to carry them: it is Google's `gki/aarch64/abi.stg` (the GKI KMI),
+plus the two IPC namespace exports below, plus every symbol in `ksun/kernelsu-lkm.txt`,
+plus every symbol the vendor modules from the stock images import. Google's list alone
+is not enough, and the first successful build showed it: the kernel exported 9,716
+symbols and still left 66 of the 227 that `kernelsu.ko` imports undefined, because
+nothing inside the tree uses them.
+
 ## The patches
 
 One patch is required for GKI 6.12 and newer and it is in `patches/`:
