@@ -21,6 +21,11 @@ import struct
 import sys
 
 RESERVED = 4096
+GEOMETRY_SIZE = 4096
+# The geometry is written twice, at 4096 and again at 8192, so metadata starts at
+# 4096 + 2 * 4096. Reading it as 4096 + 4096 reads the second geometry copy as if
+# it were a metadata header, which is exactly how this went wrong once.
+METADATA_START = RESERVED + 2 * GEOMETRY_SIZE
 GEOMETRY_MAGIC = 0x616C4467
 HEADER_MAGIC = 0x414C5030
 SECTOR = 512
@@ -127,7 +132,7 @@ def load(fh):
     # liblp keeps one copy per slot and then a backup of each: slots 0..n-1 are the
     # primaries, n..2n-1 the backups, all the same size.
     for slot in range(max(slot_count, 1) * 2):
-        offset = RESERVED + RESERVED + slot * max_size
+        offset = METADATA_START + slot * max_size
         candidate, reason = read_header(fh, offset)
         if candidate:
             debug(f"metadata slot {slot} at {offset}: ok (v{candidate['major']}.{candidate['minor']})")

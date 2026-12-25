@@ -108,7 +108,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             clang lld llvm libelf-dev libssl-dev bc bison flex cpio kmod rsync patch \
             zstd lz4 dwarves python3 unzip curl ca-certificates file e2fsprogs xxd \
-            bindgen libclang-dev
+            bindgen libclang-dev libdw-dev
           sudo apt-get install -y --no-install-recommends android-sdk-libsparse-utils || \
             echo "::warning::simg2img not available; a sparse super image would be skipped"
           clang --version | head -2
@@ -178,7 +178,7 @@ jobs:
         if: env.BOOT_URL == ''
         run: |
           set -euo pipefail
-          key="serenity-stock-v2-$(printf '%s' "$FIRMWARE_URL" | sha256sum | cut -c1-12)"
+          key="serenity-stock-v3-$(printf '%s' "$FIRMWARE_URL" | sha256sum | cut -c1-12)"
           echo "CACHE_KEY=$key" >> "$GITHUB_ENV"
           echo "cache key: $key"
 
@@ -403,6 +403,13 @@ jobs:
               echo "dropped_from_base: $opt" >> "$WORK/run-info.txt"
             fi
           done
+          # Module signing matters for the vendor modules: without FORCE the kernel
+          # loads modules whose signature it cannot check, so nothing needs re-signing.
+          if grep -qx 'CONFIG_MODULE_SIG_FORCE=y' "$WORK/base.config"; then
+            echo "module_signature: forced in the base config" >> "$WORK/run-info.txt"
+          else
+            echo "module_signature: MODULE_SIG set, FORCE not set, so unsigned modules load if vermagic and crcs match" >> "$WORK/run-info.txt"
+          fi
 
       - name: Build the kernel
         run: |
