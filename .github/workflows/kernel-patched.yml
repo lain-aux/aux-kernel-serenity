@@ -373,20 +373,38 @@ jobs:
           import pathlib
           import re
 
-          files = [p for p in pathlib.Path("android").glob("abi_gki_aarch64*")
-                   if p.suffix not in (".xml", ".stg")]
+          # The KMI symbol lists live in android/ in some trees and in
+          # gki/<arch>/symbols/ in this one; take whichever is there.
+          roots = [pathlib.Path("android"), pathlib.Path("gki/aarch64/symbols")]
+          files = []
+          for root in roots:
+              if not root.is_dir():
+                  continue
+              files += [p for p in root.rglob("*")
+                        if p.is_file() and "abi_gki_aarch64" in p.name
+                        and p.suffix not in (".xml", ".stg")]
           symbols = set()
           for path in files:
               for line in path.read_text(errors="replace").splitlines():
                   line = line.split("#")[0].strip()
                   if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", line):
                       symbols.add(line)
+          source = f"{len(files)} symbol list files"
+          if not symbols:
+              # Last resort: the ABI definition lists every symbol in the KMI.
+              stg = pathlib.Path("gki/aarch64/abi.stg")
+              if stg.is_file():
+                  for line in stg.read_text(errors="replace").splitlines():
+                      match = re.match(r'\s*name:\s*"([A-Za-z_][A-Za-z0-9_]*)"\s*$', line)
+                      if match:
+                          symbols.add(match.group(1))
+                  source = "gki/aarch64/abi.stg"
           if not symbols:
               raise SystemExit(
-                  "no symbols found in android/abi_gki_aarch64*: refusing to write an empty ABI symbol list"
+                  "no KMI symbols found in the tree: refusing to write an empty ABI symbol list"
               )
           pathlib.Path("abi_symbollist.raw").write_text("\n".join(sorted(symbols)) + "\n")
-          print(f"abi_symbollist.raw: {len(symbols)} symbols from {len(files)} files")
+          print(f"abi_symbollist.raw: {len(symbols)} symbols from {source}")
           PY
           ls -l abi_symbollist.raw
           echo "abi_symbollist: $(wc -l < abi_symbollist.raw) symbols" >> "$WORK/run-info.txt"
@@ -467,6 +485,19 @@ jobs:
           echo "module_versions: $(grep -E '^CONFIG_MODVERSIONS=' .config || echo 'CONFIG_MODVERSIONS not set')" >> "$WORK/run-info.txt"
           echo "extended_modversions: $(grep -E '^CONFIG_EXTENDED_MODVERSIONS=' .config || echo 'CONFIG_EXTENDED_MODVERSIONS not set')" >> "$WORK/run-info.txt"
           echo "force_load: $(grep -E '^CONFIG_MODULE_FORCE_LOAD=' .config || echo 'CONFIG_MODULE_FORCE_LOAD not set')" >> "$WORK/run-info.txt"
+
+          # What the container stack actually needs, recorded from the built config, so
+          # it can be compared against what an out-of-tree module like lkm4ctr supplies.
+          prereqs=""
+          for opt in CONFIG_NAMESPACES CONFIG_NET_NS CONFIG_UTS_NS CONFIG_TIME_NS \
+                     CONFIG_PID_NS CONFIG_IPC_NS CONFIG_USER_NS CONFIG_CGROUP_NS \
+                     CONFIG_DEVTMPFS CONFIG_OVERLAY_FS CONFIG_CGROUPS CONFIG_SECCOMP \
+                     CONFIG_VETH CONFIG_BRIDGE CONFIG_MACVLAN CONFIG_NTSYNC \
+                     CONFIG_SYSVIPC CONFIG_POSIX_MQUEUE; do
+            value=$(grep -E "^$opt=" .config | cut -d= -f2 || true)
+            prereqs="$prereqs $opt=${value:-n}"
+          done
+          echo "container_prereqs:$prereqs" >> "$WORK/run-info.txt"
 
       - name: Build the kernel
         run: |
