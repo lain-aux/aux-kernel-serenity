@@ -882,15 +882,21 @@ jobs:
           # so the comparison needs the flags half as well as the release.
           kernel_magic=$(modinfo -F vermagic "$(find . -path ./Documentation -prune -o -name '*.ko' -print | head -1)" 2>/dev/null || true)
           echo "kernel vermagic: ${kernel_magic:-unknown}"
-          # The same flags with the stock release, so a module the phone cannot load
-          # today is not counted against this build.
-          kernel_flags="${kernel_magic#"${kernel_magic%% *}"}"
-          stock_magic="${STOCK_RELEASE}${kernel_flags}"
-          echo "stock vermagic:  ${stock_magic}"
+          # The one Alfred checked by hand, read three ways, so a parse that disagrees
+          # with the phone is visible instead of argued about.
+          ko=$(find "$WORK/modules" -name 'apsys_dvfs.ko' | head -1)
+          if [ -n "$ko" ]; then
+            echo "apsys_dvfs.ko: $ko"
+            echo "  modinfo:  $(modinfo -F vermagic "$ko")"
+            echo "  .modinfo: $(readelf -p .modinfo "$ko" | grep -m1 'vermagic=' | sed 's/.*vermagic=//')"
+            echo "  sections: $(readelf -S -W "$ko" | grep -oE '__version[a-z_]*' | sort -u | tr '\n' ' ')"
+            echo "  __versions size: $(readelf -S -W "$ko" | awk '/ __versions /{print $7}')"
+          else
+            echo "apsys_dvfs.ko is not among the collected modules"
+          fi
           python3 "$KERNEL_REPO/kmi-check.py" modules \
             --ko-dir "$WORK/modules" \
             --kernel-vermagic "$kernel_magic" \
-            --stock-vermagic "$stock_magic" \
             --symvers Module.symvers \
             --system-map System.map \
             --release "$(cat include/config/kernel.release)" \

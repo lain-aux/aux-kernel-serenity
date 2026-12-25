@@ -221,10 +221,15 @@ def read_versions(ko, tmpdir, index):
     every module look unversioned, which turned the crc comparison into a presence
     check without saying so.
     """
+    has_versions = False
     entries = []
 
     info = section_info(ko, "__versions")
     if info:
+        # The section being there is what the kernel asks about, not its size: an
+        # empty __versions still makes same_magic() ignore the release string, which
+        # is exactly how a module built for another release loads on this kernel.
+        has_versions = True
         addr, _size = info
         dest = os.path.join(tmpdir, f"versions-{index}.bin")
         if dump_section(ko, "__versions", dest):
@@ -245,6 +250,7 @@ def read_versions(ko, tmpdir, index):
     crcs_info = section_info(ko, "__version_ext_crcs")
     names_info = section_info(ko, "__version_ext_names")
     if crcs_info and names_info:
+        has_versions = True
         crcs_path = os.path.join(tmpdir, f"ext-crcs-{index}.bin")
         names_path = os.path.join(tmpdir, f"ext-names-{index}.bin")
         if dump_section(ko, "__version_ext_crcs", crcs_path) and \
@@ -264,7 +270,7 @@ def read_versions(ko, tmpdir, index):
             if os.path.exists(path):
                 os.unlink(path)
 
-    return entries or None
+    return has_versions, entries
 
 
 def vermagic(ko):
@@ -374,7 +380,7 @@ def same_magic(module_magic, kernel_magic, has_version_info):
 
 
 def check_modules(ko_dir, built, release, out, exported=None, skip_vermagic=False,
-                  kernel_vermagic="", stock_vermagic=""):
+                  kernel_vermagic=""):
     kos = []
     for root, _dirs, files in os.walk(ko_dir):
         for name in sorted(files):
@@ -387,7 +393,6 @@ def check_modules(ko_dir, built, release, out, exported=None, skip_vermagic=Fals
     out(f"vendor modules found: {len(kos)}")
 
     bad_vermagic = []
-    other_vermagic = []
     want_magic = kernel_vermagic or release
     imported = {}
     provided = set()
@@ -396,24 +401,20 @@ def check_modules(ko_dir, built, release, out, exported=None, skip_vermagic=Fals
         provided |= module_exports(ko)
         # The crcs come first: whether the module carries any is what decides how
         # its vermagic is compared.
-        entries = read_versions(ko, "/tmp", index)
+        has_versions, entries = read_versions(ko, "/tmp", index)
         magic = vermagic(ko)
-        if magic and want_magic and not same_magic(magic, want_magic, entries is not None):
-            # A module the stock kernel would load and this one would not is a real
-            # failure. One that does not match the stock kernel either is not
-            # evidence against this build: the phone does not load it as it stands.
-            if stock_vermagic and same_magic(magic, stock_vermagic, entries is not None):
-                bad_vermagic.append((os.path.basename(ko), magic, want_magic))
-            else:
-                other_vermagic.append((os.path.basename(ko), magic, want_magic))
-        if entries is None:
+        if magic and want_magic and not same_magic(magic, want_magic, has_versions):
+            bad_vermagic.append((os.path.basename(ko), magic, want_magic))
+        if not entries:
             # No crc table at all. That is not "nothing to check": every symbol
             # the module imports still has to be exported, or the load fails with
             # "Unknown symbol".
             names = undefined_symbols(ko)
             unversioned[os.path.basename(ko)] = names
+            kind = ("version section empty" if has_versions
+                    else "no version information")
             out(
-                f"  {os.path.basename(ko)}: no version information, "
+                f"  {os.path.basename(ko)}: {kind}, "
                 f"{len(names)} imports checked for presence only"
             )
             continue
@@ -429,15 +430,6 @@ def check_modules(ko_dir, built, release, out, exported=None, skip_vermagic=Fals
             out(f"  ... and {len(bad_vermagic) - 40} more")
     else:
         out(f"\nvermagic: every module matches the kernel {want_magic or '(not given)'}")
-
-    if other_vermagic:
-        out(f"\nVERMAGIC DIFFERS FROM BOTH THIS BUILD AND STOCK ({len(other_vermagic)} modules):")
-        out("  these carry a different release string from the stock kernel as well, so the")
-        out("  phone does not load them as it stands; they are reported, not counted.")
-        for name, magic, want in other_vermagic[:10]:
-            out(f"  {name:40s} module {magic}")
-        if len(other_vermagic) > 10:
-            out(f"  ... and {len(other_vermagic) - 10} more")
 
     if bad_vermagic and skip_vermagic:
         out("\nthese mismatches are not counted as failures here (--skip-vermagic):")
@@ -500,7 +492,6 @@ def main():
     mods = sub.add_parser("modules", help="compare against the phone's vendor modules")
     mods.add_argument("--ko-dir", required=True)
     mods.add_argument("--kernel-vermagic", default="")
-    mods.add_argument("--stock-vermagic", default="")
     mods.add_argument("--symvers", required=True)
     mods.add_argument("--release", default="")
     mods.add_argument("--report")
@@ -595,7 +586,6 @@ def main():
             exported,
             skip_vermagic=getattr(args, "skip_vermagic", False),
             kernel_vermagic=getattr(args, "kernel_vermagic", ""),
-            stock_vermagic=getattr(args, "stock_vermagic", ""),
         )
 
     if args.report:
