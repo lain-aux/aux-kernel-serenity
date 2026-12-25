@@ -227,6 +227,8 @@ jobs:
           } >> "$WORK/run-info.txt"
 
       - name: Toolchain
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
           sudo apt-get update
@@ -240,10 +242,26 @@ jobs:
           # magiskboot unpacks boot and vendor_boot headers v0 to v4 and decompresses
           # the kernel whatever it was compressed with.
           cd "$WORK"
-          apk_url=$(curl -fsSL https://api.github.com/repos/topjohnwu/Magisk/releases/latest \
-            | python3 -c 'import json,sys; a=[x["browser_download_url"] for x in json.load(sys.stdin)["assets"] if x["name"].endswith(".apk") and "debug" not in x["name"]]; print(a[0])')
+          # The release is pinned so a build cannot change because Magisk shipped, and
+          # the API lookup is only the fallback: the unauthenticated one returns 403
+          # from shared runner IPs, which killed a run.
+          apk_url="https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk"
           echo "magiskboot from $apk_url"
-          curl -fsSL -o magisk.apk "$apk_url"
+          if ! curl -fsSL --retry 3 --retry-delay 5 -o magisk.apk "$apk_url"; then
+            echo "the pinned Magisk release did not download, asking the API for the newest"
+            apk_url=""
+            for attempt in 1 2 3; do
+              apk_url=$(curl -fsSL --retry 2 -H "Authorization: Bearer $GITHUB_TOKEN" \
+                https://api.github.com/repos/topjohnwu/Magisk/releases/latest 2>/dev/null \
+                | python3 -c 'import json,sys; a=[x["browser_download_url"] for x in json.load(sys.stdin)["assets"] if x["name"].endswith(".apk") and "debug" not in x["name"]]; print(a[0])' 2>/dev/null) \
+                && [ -n "$apk_url" ] && break
+              echo "lookup attempt $attempt failed"
+              sleep $((attempt * 5))
+            done
+            [ -n "$apk_url" ] || { echo "::error::no Magisk release to take magiskboot from"; exit 1; }
+            echo "magiskboot from $apk_url"
+            curl -fsSL --retry 3 --retry-delay 5 -o magisk.apk "$apk_url"
+          fi
           unzip -o -j -q magisk.apk 'lib/x86_64/libmagiskboot.so' -d magiskboot
           chmod +x magiskboot/libmagiskboot.so
           rm -f magisk.apk
