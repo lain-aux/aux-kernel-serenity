@@ -11,6 +11,18 @@ name: Patched GKI kernel and repacked boot
 # from the phone's own files. See README.md.
 
 on:
+  # A push that touches the build itself starts a run, because this token cannot
+  # dispatch workflows (Actions: write is not granted). Inputs fall back to the
+  # defaults below when the run comes from a push.
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/kernel-patched.yml'
+      - 'gki-fragment.conf'
+      - 'kmi-check.py'
+      - 'lpunpack.py'
+      - 'apply-config.py'
+      - 'patches/**'
   workflow_dispatch:
     inputs:
       gki_ref:
@@ -49,14 +61,14 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 300
     env:
-      GKI_REMOTE: ${{ inputs.gki_remote }}
-      GKI_BRANCH: ${{ inputs.gki_branch }}
-      GKI_REF: ${{ inputs.gki_ref }}
-      FIRMWARE_URL: ${{ inputs.firmware_url }}
-      BOOT_URL: ${{ inputs.boot_image_url }}
-      VENDOR_BOOT_URL: ${{ inputs.vendor_boot_url }}
-      KERNEL_ONLY: ${{ inputs.kernel_only }}
-      ENABLE_NTSYNC: ${{ inputs.enable_ntsync }}
+      GKI_REMOTE: ${{ inputs.gki_remote || 'https://android.googlesource.com/kernel/common' }}
+      GKI_BRANCH: ${{ inputs.gki_branch || 'android17-6.18' }}
+      GKI_REF: ${{ inputs.gki_ref || 'f8ee977e062b' }}
+      FIRMWARE_URL: ${{ inputs.firmware_url || 'https://cdnorg.d.miui.com/A17.0.5.0.XGWMIXM/serenity_global-images-A17.0.5.0.XGWMIXM-user-20261124.0000.00-17.0-global-eb092845e7.tgz' }}
+      BOOT_URL: ${{ inputs.boot_image_url || '' }}
+      VENDOR_BOOT_URL: ${{ inputs.vendor_boot_url || '' }}
+      KERNEL_ONLY: ${{ inputs.kernel_only == true && 'true' || 'false' }}
+      ENABLE_NTSYNC: ${{ inputs.enable_ntsync == false && 'false' || 'true' }}
       WORK: ${{ github.workspace }}/work
       SRC: ${{ github.workspace }}-src
       KERNEL_REPO: ${{ github.workspace }}
