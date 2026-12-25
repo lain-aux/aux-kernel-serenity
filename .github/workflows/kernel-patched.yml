@@ -349,7 +349,8 @@ jobs:
         run: |
           set -euo pipefail
           cd "$WORK"
-          modules=$(find modules -name '*.ko' 2>/dev/null | wc -l)
+          mkdir -p modules
+          modules=$(find modules -name '*.ko' | wc -l)
           echo "modules from the cache: $modules"
           if [ "$modules" -eq 0 ]; then
             echo "STOCK_NEED_EXTRACT=true" >> "$GITHUB_ENV"
