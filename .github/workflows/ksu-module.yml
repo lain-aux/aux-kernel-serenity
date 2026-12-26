@@ -396,8 +396,11 @@ jobs:
           chmod 0644 pkg/modules/*.ko pkg/module.prop
           # Record what is inside, with the crc-corrected hashes, next to the modules.
           ( cd pkg/modules && sha256sum *.ko > SHA256SUMS )
-          ( cd pkg && find . -type f -printf '%p %s bytes\n' | sort > FILES.txt )
+          ( cd pkg && find . -type f -printf '%p %s bytes\n' | sort > "$WORK/files.txt" )
+          cp "$WORK/files.txt" pkg/FILES.txt
           cat pkg/FILES.txt
+          stock_release=$(sed -n 's/^stock_release: //p' "$WORK/run-info.txt")
+          [ -n "$stock_release" ] || { echo "::error::no stock_release in run-info.txt"; exit 1; }
           name="auxmod-ksu-$(date -u +%Y%m%d)-$(echo "$stock_release" | tr '/' '_').zip"
           ( cd pkg && zip -q -r -9 "$WORK/$name" . )
           echo "ZIP_NAME=$name" >> "$GITHUB_ENV"
