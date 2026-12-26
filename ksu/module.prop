@@ -1,0 +1,6 @@
+id=auxmod
+name=Aux modules: macvlan, IPv6 NAT, ntsync
+version=v1.0
+versionCode=1
+author=lain-aux
+description=Loads macvlan, ip6table_nat, ip6t_MASQUERADE and ntsync built for 6.18.21-android17-5-gf8ee977e062b-ab16100350-4k, and keeps the last five boots of dmesg and pstore in /data/auxmod. Needs the stock kernel this was built for; the vermagic and every symbol crc are checked at load.

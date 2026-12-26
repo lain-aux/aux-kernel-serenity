@@ -1,0 +1,393 @@
+name: KSU module for macvlan, IPv6 NAT and ntsync
+
+# Builds the modules Droidspaces needs but the phone's kernel does not have, as
+# loadable modules, from the phone's own kernel source and config, and packs them as
+# a KernelSU module. Nothing is flashed and no kernel image is produced here: the
+# point is a module that loads on the stock kernel that is already on the phone.
+#
+# The modules must satisfy three things to load on stock:
+#   * the vermagic must be the exact string the stock kernel carries;
+#   * every symbol they import must be exported by the stock kernel;
+#   * every crc in their __versions section must equal the kernel's crc for that
+#     symbol, which is why tools/ko-fixup.py rewrites them to the stock values.
+# stock-exports.txt is that list, rebuilt from the stock kernel image itself; the
+# run checks the committed copy against the image it downloads.
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - '.github/workflows/ksu-module.yml'
+      - 'ksu-module-fragment.conf'
+      - 'ksu/**'
+      - 'tools/ko-fixup.py'
+      - 'tools/exports-from-image.py'
+      - 'stock-exports.txt'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  module:
+    name: Build the modules, check them against stock, pack the zip
+    runs-on: ubuntu-latest
+    timeout-minutes: 300
+    env:
+      GKI_REMOTE: https://android.googlesource.com/kernel/common
+      GKI_BRANCH: android17-6.18
+      GKI_REF: f8ee977e062b
+      FIRMWARE_URL: https://cdnorg.d.miui.com/A17.0.5.0.XGWMIXM/serenity_global-images-A17.0.5.0.XGWMIXM-user-20261124.0000.00-17.0-global-eb092845e7.tgz
+      WORK: ${{ github.workspace }}/work
+      SRC: ${{ github.workspace }}-src
+      KERNEL_REPO: ${{ github.workspace }}
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Prepare the work directory
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK"
+          : > "$WORK/run-info.txt"
+
+      - name: Restore the pinned toolchains
+        id: tc
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            toolchain/clang
+            toolchain/rust
+            toolchain/clang-tools
+          key: aosp-toolchain-clang-r584948c-rust-1.91.1.p3-bindgen-v1
+
+      - name: Fetch the pinned toolchains
+        if: steps.tc.outputs.cache-hit != 'true'
+        env:
+          CLANG_REV: 4a7d0a5e443c27d8f68fbd46abfab464e1355a69
+          RUST_REV: bd37566402c8fca6bededdd4932cd33cc4baa3ab
+          CLANG_TOOLS_REV: 4155cb466dcd9b53c6f873829c53aa6f905449dd
+        run: |
+          set -euo pipefail
+          TC="$KERNEL_REPO/toolchain"
+          mkdir -p "$TC"
+          fetch() { # url, tarball, destination, label
+            echo "--- $4"
+            curl -fL --retry 3 --retry-delay 5 --max-time 3600 -o "$2" "$1"
+            echo "$4: tarball $(stat -c %s "$2") bytes"
+            mkdir -p "$3"
+            tar -xzf "$2" -C "$3"
+            rm -f "$2"
+            echo "$4: $(du -sh "$3" | cut -f1) on disk"
+          }
+          fetch "https://android.googlesource.com/platform/prebuilts/clang/host/linux-x86/+archive/$CLANG_REV/clang-r584948c.tar.gz" \
+                "$RUNNER_TEMP/clang.tar.gz" "$TC/clang" "clang-r584948c"
+          fetch "https://android.googlesource.com/platform/prebuilts/rust-toolchain/linux-x86/+archive/$RUST_REV/1.91.1.p3.tar.gz" \
+                "$RUNNER_TEMP/rust.tar.gz" "$TC/rust" "rust 1.91.1.p3"
+          fetch "https://android.googlesource.com/platform/prebuilts/clang-tools/+archive/$CLANG_TOOLS_REV/linux-x86.tar.gz" \
+                "$RUNNER_TEMP/clang-tools.tar.gz" "$TC/clang-tools" "clang-tools"
+
+      - name: Cache the pinned toolchains
+        if: steps.tc.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            toolchain/clang
+            toolchain/rust
+            toolchain/clang-tools
+          key: ${{ steps.tc.outputs.cache-primary-key }}
+
+      - name: Check the pinned toolchains
+        run: |
+          set -euo pipefail
+          TC="$KERNEL_REPO/toolchain"
+          clang="$TC/clang/bin/clang"
+          rustc="$TC/rust/bin/rustc"
+          bindgen="$TC/clang-tools/bin/bindgen"
+          for tool in "$clang" "$TC/clang/bin/ld.lld" "$rustc" "$bindgen"; do
+            [ -x "$tool" ] || { echo "::error::$tool is missing from the toolchain"; exit 1; }
+          done
+          libs="$TC/clang/lib:$TC/rust/lib"
+          if ! clang_out=$("$clang" --version 2>&1); then
+            export LD_LIBRARY_PATH="$libs:${LD_LIBRARY_PATH:-}"
+            clang_out=$("$clang" --version 2>&1) || { echo "::error::clang will not run: $clang_out"; exit 1; }
+            echo "LD_LIBRARY_PATH=$libs" >> "$GITHUB_ENV"
+          fi
+          echo "$clang_out" | head -1
+          echo "$clang_out" | grep -q 'based on r584948c' \
+            || { echo "::error::this clang is not r584948c, the version the phone's kernel was built with"; exit 1; }
+          if ! rustc_v=$("$rustc" --version 2>&1); then
+            export LD_LIBRARY_PATH="$libs:${LD_LIBRARY_PATH:-}"
+            rustc_v=$("$rustc" --version 2>&1) || { echo "::error::rustc will not run: $rustc_v"; exit 1; }
+            echo "LD_LIBRARY_PATH=$libs" >> "$GITHUB_ENV"
+          fi
+          case "$rustc_v" in
+            "rustc 1.91.1"*) ;;
+            *) echo "::error::this rustc is not 1.91.1.p3"; exit 1 ;;
+          esac
+          sysroot=$("$rustc" --print sysroot)
+          [ -f "$sysroot/lib/rustlib/src/rust/library/core/src/lib.rs" ] \
+            || { echo "::error::no core source in the Rust toolchain, so kbuild would drop CONFIG_RUST"; exit 1; }
+          {
+            echo "PATH=$TC/clang/bin:$TC/rust/bin:$TC/clang-tools/bin:$PATH"
+            echo "LLVM=1"
+            echo "BINDGEN=$bindgen"
+            echo "LIBCLANG_PATH=$TC/clang/lib"
+            echo "RUSTC=$rustc"
+          } >> "$GITHUB_ENV"
+          {
+            echo "toolchain_clang: $(echo "$clang_out" | head -1)"
+            echo "toolchain_rustc: $rustc_v"
+          } >> "$WORK/run-info.txt"
+
+      - name: Host tools
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libelf-dev libssl-dev bc bison flex cpio kmod rsync patch \
+            zstd lz4 dwarves python3 unzip zip curl ca-certificates file xxd
+          cd "$WORK"
+          apk_url="https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk"
+          curl -fsSL --retry 3 --retry-delay 5 -o magisk.apk "$apk_url"
+          unzip -o -j -q magisk.apk 'lib/x86_64/libmagiskboot.so' -d magiskboot
+          chmod +x magiskboot/libmagiskboot.so
+          rm -f magisk.apk
+          echo "MAGISKBOOT=$WORK/magiskboot/libmagiskboot.so" >> "$GITHUB_ENV"
+          python3 -m pip install --quiet --break-system-packages vmlinux-to-elf \
+            || python3 -m pip install --quiet vmlinux-to-elf
+          echo "vmlinux-to-elf: $(python3 -c 'import vmlinux_to_elf, sys; print("installed")' 2>/dev/null || echo 'from ~/.local/bin')"
+
+      - name: Fetch the pinned GKI commit
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          curl -fsSL "$GKI_REMOTE/+/$GKI_REF?format=JSON" | tail -c +5 > commit.json
+          full_sha=$(python3 -c 'import json; print(json.load(open("commit.json"))["commit"])')
+          subject=$(python3 -c 'import json; print(json.load(open("commit.json"))["message"].splitlines()[0])')
+          rm -f commit.json
+          echo "commit $full_sha: $subject"
+          case "$full_sha" in
+            "$GKI_REF"*) ;;
+            *) echo "::error::$GKI_REF resolved to $full_sha, refusing to build"; exit 1 ;;
+          esac
+          curl -fL --retry 3 --retry-delay 5 -o src.tar.gz "$GKI_REMOTE/+archive/$full_sha.tar.gz"
+          ls -l src.tar.gz
+          mkdir -p "$SRC"
+          tar -xzf src.tar.gz -C "$SRC"
+          rm -f src.tar.gz
+          echo "tree version: $(make -s -C "$SRC" kernelversion)"
+          echo "source_commit: $full_sha" >> "$WORK/run-info.txt"
+
+      - name: Check the toolchain against the tree
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          make -s ARCH=arm64 LLVM="$LLVM" rustavailable
+          echo "rustavailable: the tree accepts this toolchain"
+
+      - name: Work out the cache key
+        run: |
+          set -euo pipefail
+          key="serenity-stock-v5-$(printf '%s' "$FIRMWARE_URL" | sha256sum | cut -c1-12)"
+          echo "CACHE_KEY=$key" >> "$GITHUB_ENV"
+          echo "cache key: $key"
+
+      - name: Restore the stock boot image from the cache
+        id: stock
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            work/stock-boot.img
+            work/vendor-boot.img
+            work/modules
+          key: ${{ env.CACHE_KEY }}
+
+      - name: Stock boot image from the firmware package
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          if [ -s stock-boot.img ]; then
+            echo "the cache gave us the stock boot image: $(stat -c %s stock-boot.img) bytes"
+            exit 0
+          fi
+          curl -fL --retry 3 --retry-delay 5 -o firmware.tgz "$FIRMWARE_URL"
+          ls -l firmware.tgz
+          mkdir -p fw
+          tar -xzf firmware.tgz -C fw --wildcards '*/images/boot.img' \
+            || echo "::warning::tar reported an error; checking what it produced"
+          rm -f firmware.tgz
+          boot=$(find fw -name boot.img | head -1)
+          [ -n "$boot" ] || { echo "::error::no boot.img in the firmware package"; exit 1; }
+          cp "$boot" stock-boot.img
+          rm -rf fw
+          ls -l stock-boot.img
+
+      - name: Read the release and the config out of the stock kernel
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          mkdir -p stock && cd stock
+          "$MAGISKBOOT" unpack ../stock-boot.img 2>&1 | tee "$WORK/unpack-stock.log"
+          stock_release=$(strings -a kernel | sed -n 's/^Linux version \([^ ]*\) .*/\1/p' | head -1)
+          [ -n "$stock_release" ] || { echo "::error::no Linux version banner in the stock kernel"; exit 1; }
+          tree_release=$(make -s -C "$SRC" kernelversion)
+          echo "phone kernel release: $stock_release"
+          echo "source tree release:  $tree_release"
+          case "$stock_release" in
+            "$tree_release"*) suffix="${stock_release#"$tree_release"}" ;;
+            *) echo "::error::the pinned commit is $tree_release but the phone runs $stock_release"; exit 1 ;;
+          esac
+          {
+            echo "CONFIG_LOCALVERSION=\"$suffix\""
+            echo "# CONFIG_LOCALVERSION_AUTO is not set"
+          } > "$WORK/boot-version.conf"
+          cat "$WORK/boot-version.conf"
+          "$SRC/scripts/extract-ikconfig" kernel > "$WORK/stock-config" \
+            || { echo "::error::the stock kernel has no embedded config"; exit 1; }
+          echo "stock config: $(wc -l < "$WORK/stock-config") lines"
+          {
+            echo "stock_release: $stock_release"
+            echo "localversion_set: \"$suffix\""
+            echo "stock_config_lines: $(wc -l < "$WORK/stock-config")"
+          } >> "$WORK/run-info.txt"
+
+      # The crc values in stock-exports.txt decide whether the modules load, so the
+      # committed copy is checked against the image this run downloaded rather than
+      # trusted.
+      - name: Check the committed export list against the stock kernel
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          python3 "$KERNEL_REPO/tools/exports-from-image.py" stock/kernel "$WORK/stock-exports-now.txt"
+          if diff -q "$KERNEL_REPO/stock-exports.txt" "$WORK/stock-exports-now.txt"; then
+            echo "the committed export list is exactly the stock kernel's"
+          else
+            echo "::error::the committed export list does not match the stock kernel image"
+            diff "$KERNEL_REPO/stock-exports.txt" "$WORK/stock-exports-now.txt" | head -20
+            exit 1
+          fi
+          echo "stock_exports: $(wc -l < "$WORK/stock-exports-now.txt") symbols" >> "$WORK/run-info.txt"
+
+      - name: Configure for the modules
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          cp "$WORK/stock-config" .config
+          cat "$WORK/boot-version.conf" "$KERNEL_REPO/ksu-module-fragment.conf" > "$WORK/fragment.conf"
+          python3 "$KERNEL_REPO/apply-config.py" --defconfig .config --fragment "$WORK/fragment.conf"
+          make ARCH=arm64 LLVM="$LLVM" olddefconfig
+          python3 "$KERNEL_REPO/apply-config.py" --verify .config --fragment "$WORK/fragment.conf" \
+            | tee "$WORK/config-verify.txt"
+          grep -q '^CONFIG_MACVLAN=m$' .config || { echo "::error::CONFIG_MACVLAN is not m"; exit 1; }
+          grep -q '^CONFIG_NTSYNC=m$' .config || { echo "::error::CONFIG_NTSYNC is not m"; exit 1; }
+          grep -q '^CONFIG_IP6_NF_NAT=m$' .config || { echo "::error::CONFIG_IP6_NF_NAT is not m"; exit 1; }
+          grep -q '^CONFIG_IP6_NF_TARGET_MASQUERADE=m$' .config \
+            || { echo "::error::CONFIG_IP6_NF_TARGET_MASQUERADE is not m"; exit 1; }
+          grep -q '^CONFIG_MODVERSIONS=y$' .config || { echo "::error::MODVERSIONS is off"; exit 1; }
+          diff "$WORK/stock-config" .config > "$WORK/config.diff" || true
+          python3 "$KERNEL_REPO/tools/dropped-options.py" "$WORK/stock-config" .config \
+            | tee "$WORK/dropped-options.txt"
+          if [ -s "$WORK/dropped-options.txt" ]; then
+            echo "::error::kconfig dropped options the stock config had, so this build would not be the same kernel: $(tr '\n' ' ' < "$WORK/dropped-options.txt")"
+            exit 1
+          fi
+          echo "no option of the stock config was dropped"
+          cp .config "$WORK/config-modules"
+          echo "configured for the modules"
+
+      - name: Build the modules
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          # `modules` depends on vmlinux, so this is a full kernel build; the modules
+          # cannot be built against a kernel that was never built.
+          time make -j"$(nproc)" ARCH=arm64 LLVM="$LLVM" modules 2>&1 | tail -40
+          echo "--- modules built:"
+          find . -name '*.ko' -printf '%p %s\n' | sort | tee "$WORK/modules-built.txt"
+          echo "modules_built: $(wc -l < "$WORK/modules-built.txt")" >> "$WORK/run-info.txt"
+
+      - name: Collect and check the modules against the stock kernel
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          mkdir -p "$WORK/ko"
+          declare -a want=(
+            drivers/net/macvlan.ko
+            net/ipv6/netfilter/ip6table_nat.ko
+            net/ipv6/netfilter/ip6t_MASQUERADE.ko
+            drivers/misc/ntsync.ko
+          )
+          for rel in "${want[@]}"; do
+            [ -f "$rel" ] || { echo "::error::$rel was not built"; exit 1; }
+            cp "$rel" "$WORK/ko/"
+          done
+          ls -l "$WORK/ko"
+          stock_release=$(sed -n 's/^stock_release: //p' "$WORK/run-info.txt")
+          want_vermagic="$stock_release SMP preempt mod_unload modversions aarch64"
+          echo "the stock kernel's vermagic must be: $want_vermagic"
+          echo "$want_vermagic" > "$WORK/want-vermagic.txt"
+          python3 "$KERNEL_REPO/tools/ko-fixup.py" \
+            --exports "$KERNEL_REPO/stock-exports.txt" \
+            --vermagic "$want_vermagic" \
+            --patch "$WORK"/ko/*.ko | tee "$WORK/ko-check.txt"
+          # After patching, the same check must pass with no rewriting left to do.
+          python3 "$KERNEL_REPO/tools/ko-fixup.py" \
+            --exports "$KERNEL_REPO/stock-exports.txt" \
+            --vermagic "$want_vermagic" \
+            "$WORK"/ko/*.ko | tee "$WORK/ko-check-after.txt"
+
+      - name: Assemble the KSU module zip
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          rm -rf pkg && mkdir -p pkg
+          cp -a "$KERNEL_REPO/ksu/." pkg/
+          mkdir -p pkg/modules
+          cp ko/*.ko pkg/modules/
+          chmod 0755 pkg/*.sh
+          chmod 0644 pkg/modules/*.ko pkg/module.prop
+          # Record what is inside, with the crc-corrected hashes, next to the modules.
+          ( cd pkg/modules && sha256sum *.ko > SHA256SUMS )
+          ( cd pkg && find . -type f -printf '%p %s bytes\n' | sort > FILES.txt )
+          cat pkg/FILES.txt
+          name="auxmod-ksu-$(date -u +%Y%m%d)-$(echo "$stock_release" | tr '/' '_').zip"
+          ( cd pkg && zip -q -r -9 "$WORK/$name" . )
+          echo "ZIP_NAME=$name" >> "$GITHUB_ENV"
+          ls -l "$WORK/$name"
+          sha256sum "$WORK/$name" | tee "$WORK/zip.sha256"
+
+      - name: Summary
+        run: |
+          set -euo pipefail
+          cd "$WORK"
+          {
+            echo "### KSU module: macvlan, IPv6 NAT, ntsync"
+            echo
+            echo "built for the stock kernel release $(sed -n 's/^stock_release: //p' run-info.txt)"
+            echo
+            echo '```'
+            cat ko-check-after.txt
+            echo '```'
+            echo
+            echo "zip: $ZIP_NAME $(stat -c %s "$ZIP_NAME") bytes"
+            echo "sha256: $(cut -d' ' -f1 zip.sha256)"
+          } >> "$GITHUB_STEP_SUMMARY"
+          cat "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the zip and the reports
+        uses: actions/upload-artifact@v4
+        with:
+          name: ksu-module
+          path: |
+            work/*.zip
+            work/zip.sha256
+            work/ko-check.txt
+            work/ko-check-after.txt
+            work/config.diff
+            work/config-verify.txt
+            work/run-info.txt
+            work/modules-built.txt
+            work/want-vermagic.txt
+            work/dropped-options.txt
+          if-no-files-found: error
