@@ -33,7 +33,8 @@ so that whoever picks this up does not have to read a transcript.
 
 ## What has not been proven
 
-**That a kernel we built boots.** Two attempts, both ending in a black screen:
+**That a kernel we built boots.** *Settled on the 26th: stage 6 flashes and boots, see
+the third session below.* Before that, two attempts, both ending in a black screen:
 
 1. The full build flashed on the 25th: Android did not come up, he restored stock.
 2. Stage 0 through `fastboot boot` on the 26th: crash, black screen, restored stock.
@@ -83,6 +84,7 @@ reboot, and switch back on failure. Rollback is always the stock image.
 | `stage0-test-20261226` | stage 0 kernel + init_boot ramdisk, for `fastboot boot` (41c1d7cb) |
 | `control-stock-kernel-20261226` | stock kernel + the same ramdisk, the control (7414b0dc) |
 | `stage0-flash-20261226` | stage 0 kernel only, for `fastboot flash` (0ae322c6) |
+| `stage6-flash-20261226` | stage 6, the Droidspaces set, booted on the phone (90abd18f) |
 | `stock-boot-a17.0.5.0` | the stock boot.img, the way back (bef66515) |
 | `auxmod-ksu-20261226` | KSU module: ntsync + pstore/dmesg capture + bootloop guard |
 
@@ -151,11 +153,46 @@ workflow asserts those flags against the phone's kernel instead of asserting the
 release. First-stage init picks the module directory by major.minor when no directory
 matches the release exactly, so the stock directory in the ramdisk still serves.
 
-**Two things the CI needed that the patch alone did not carry.** `stage-config.py` emits
+**Three things the CI needed that the patch alone did not carry.** `stage-config.py` emits
 only the options its stage lists, so `CONFIG_LOCALVERSION` from `gki-fragment.conf` never
 reached the build; and the step that reproduces the stock release wrote
 `CONFIG_LOCALVERSION` into `boot-version.conf` after the fragment, which wins because
 `apply-config.py` applies fragments in order. The workflow now takes the release name
 from the fragment and keeps the stock suffix only as the fallback.
 `crc-from-stock.py` needs `vmlinux-to-elf`, which the runner does not ship, so a step
-installs it before the crc rewrite.
+installs it before the crc rewrite. And the vermagic comparison read `$WORK/Image`,
+which the same step only creates a few lines below it, so it read a file that was not
+there yet; it reads `arch/arm64/boot/Image` now.
+
+## 26 December, third session: stage 6 boots on the phone
+
+**Proven, on the device.** He flashed stage 6 and reports: `uname -r` reads
+`6.18.21-android17-5-aux`, `/dev/ntsync` exists with no module loaded, and the
+Droidspaces requirements check is all green, macvlan, IPv6 NAT and user namespaces
+included. That is the first kernel we built that runs on this phone. It also settles
+the morning's two open questions: the wrapper is sound when the image is flashed
+rather than handed to `fastboot boot`, and stage 0's black screen was that path, not
+the kernel.
+
+**What it took.** The crc rewrite is what makes the phone's own modules load: they
+compare symbol crcs, our build computes them from its own DWARF, and writing the stock
+values into the kcrctab is what stopped `sprd_ssmh` from killing PID 1. The kABI gate
+is what keeps that honest, and on stage 6 it reports 11652 structs compared with every
+shared member where the stock kernel has it; `task_struct` is 4736 bytes in both, all
+239 stock members keep their bit offsets, and the two sysv fields sit in the 24-byte
+hole between `rt_priority` and `se` that stock already had. The repack splices the
+Image into the stock boot image instead of letting magiskboot rebuild the tail, so
+both OEM vbmeta structs and the AVB footer stay byte-identical to stock.
+
+**The image.** `stage6-flash-20261226`, boot.img sha256
+`90abd18f33db3a06d883416526357e13e9c8bdc68c27300e81a15b76268173fd`, 67,108,864 bytes,
+kernel Image sha256 `073e4fe25260e9350f300f822bb34c02736aee1b4fc7f0d4146391d6549ce7ed`,
+built from commit `5a72fcd`, run 51969093895. The AnyKernel3 zip of the same build is
+`serenity-kernel-6.18.21-android17-5-aux.zip`, sha256
+`3c486715b43a056f2986378cd2c106047b6182b70e231c18d4ccafcf16535ac9`. Flash it; a
+kernel-only image has no ramdisk for `fastboot boot` to init from.
+
+**Still unproven.** Stages 1 to 5 were never built or booted. Stage 6 is the one that
+shipped, so the ladder never did the bisecting it exists for: nothing above stage 0
+has been shown to be a necessary step, only that the whole set together boots. If a
+future option needs isolating, the ladder still works.
