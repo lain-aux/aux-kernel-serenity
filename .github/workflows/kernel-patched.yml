@@ -507,7 +507,10 @@ jobs:
           echo "release name from gki-fragment.conf: '${release_name:-<none, using the stock suffix>}'"
           {
             echo "CONFIG_LOCALVERSION=\"${release_name:-$suffix}\""
-            echo "# CONFIG_LOCALVERSION_AUTO is not set"
+            # A real option line, not the "# CONFIG_X is not set" comment form: apply-config.py
+            # skips comment lines, so the comment form never turned AUTO off and the stock
+            # config kept CONFIG_LOCALVERSION_AUTO=y.
+            echo "CONFIG_LOCALVERSION_AUTO=n"
           } > "$WORK/boot-version.conf"
           cat "$WORK/boot-version.conf"
 
@@ -602,7 +605,10 @@ jobs:
           cd "$SRC"
           fragments=()
           if [ "$BISECT_STAGE" != "0" ]; then
-            python3 "$KERNEL_REPO/stage-config.py" --stage "$BISECT_STAGE" --out "$WORK/fragment.conf"
+            # --fragment has to be given by path: this step runs in $SRC, and the script's
+            # default is the relative gki-fragment.conf, which only exists in the repo.
+            python3 "$KERNEL_REPO/stage-config.py" --stage "$BISECT_STAGE" \
+              --fragment "$KERNEL_REPO/gki-fragment.conf" --out "$WORK/fragment.conf"
             if [ "$ENABLE_NTSYNC" != "true" ]; then
               grep -v '^CONFIG_NTSYNC=' "$WORK/fragment.conf" > "$WORK/fragment-nontsync.conf"
               fragments+=("$WORK/fragment-nontsync.conf")
