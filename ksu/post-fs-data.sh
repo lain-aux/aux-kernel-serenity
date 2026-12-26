@@ -43,6 +43,57 @@ if [ -n "$BOOT" ]; then
   dmesg > "$BOOT/dmesg-early.txt" 2>/dev/null
 fi
 
+# --- the bootloop guard ------------------------------------------------------
+# A module that panics the kernel never gets to the code below it, so a bad module
+# would cost a reboot every time it is tried. The counter is raised before the
+# modules are loaded and cleared by service.sh once the boot completes. Two boots in
+# a row that never completed stop the next one from loading anything, and the phone
+# stays usable until the marker is removed.
+COUNTER=$STATE/boot-attempts
+MARKER=$STATE/load-disabled
+state=$(cat "$COUNTER" 2>/dev/null)
+disabled=no
+case "$state" in
+  *disabled*) attempts=${state%% *}; disabled=yes ;;
+  ''|*[!0-9]*) attempts=0 ;;
+  *) attempts=$state ;;
+esac
+case "$attempts" in
+  ''|*[!0-9]*) attempts=0 ;;
+esac
+attempts=$((attempts + 1))
+
+if [ "$disabled" = yes ]; then
+  if [ -f "$MARKER" ]; then
+    echo "$attempts disabled" > "$COUNTER" 2>/dev/null
+    say "SKIPPED: boots in a row did not complete, so no module is loaded on this one"
+    say "the crash records from those boots are in $STATE/boots/"
+    say "remove $MARKER and reboot to try again"
+    exit 0
+  fi
+  say "the stop marker was removed, so the count starts again"
+  attempts=1
+fi
+
+if [ "$attempts" -gt 2 ]; then
+  echo "$attempts disabled" > "$COUNTER" 2>/dev/null
+  {
+    echo "The modules were not loaded on this boot."
+    echo
+    echo "The phone started several times in a row without reaching a completed"
+    echo "boot after the modules were loaded, which is what a module that panics looks"
+    echo "like. Nothing is loaded while this file exists."
+    echo
+    echo "The crash records from those boots are in $STATE/boots/."
+    echo "To try again:  rm $MARKER   then reboot."
+    echo "To stop for good: uninstall this module in KernelSU."
+  } > "$MARKER" 2>/dev/null
+  say "SKIPPED: $((attempts - 1)) boots in a row did not complete, nothing is loaded"
+  exit 0
+fi
+echo "$attempts" > "$COUNTER" 2>/dev/null
+rm -f "$MARKER" 2>/dev/null
+
 # --- the modules -------------------------------------------------------------
 is_loaded()  { grep -q "^$1 " /proc/modules 2>/dev/null; }
 is_builtin() { [ -d "/sys/module/$1" ] && ! is_loaded "$1"; }

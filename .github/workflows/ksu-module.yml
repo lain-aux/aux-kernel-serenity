@@ -145,7 +145,7 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
-            libelf-dev libssl-dev bc bison flex cpio kmod rsync patch \
+            libelf-dev libdw-dev elfutils libssl-dev bc bison flex cpio kmod rsync patch \
             zstd lz4 dwarves python3 unzip zip curl ca-certificates file xxd
           cd "$WORK"
           apk_url="https://github.com/topjohnwu/Magisk/releases/download/v31.1/Magisk-v31.1.apk"
@@ -268,6 +268,29 @@ jobs:
             exit 1
           fi
           echo "stock_exports: $(wc -l < "$WORK/stock-exports-now.txt") symbols" >> "$WORK/run-info.txt"
+
+      # The crcs this build writes into the modules are the stock kernel's, which is
+      # only sound because the modules are compiled from the stock tree with the
+      # stock config: no kABI patch, no export patches, no option of ours. If any of
+      # those were in the tree the ABI would no longer be the stock ABI and a
+      # supplied crc would hide a real difference, so their presence is a failure.
+      - name: Check the tree is the stock tree, unpatched
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          fail=0
+          grep -q '__kabi_ignored_0' include/linux/sched.h \
+            && { echo "::error::the SYSVIPC kABI patch (001) is in the tree; the modules must be built from the stock tree"; fail=1; }
+          grep -q '^EXPORT_SYMBOL_GPL(init_ipc_ns)' ipc/msgutil.c \
+            && { echo "::error::the IPC namespace export patch (002) is in the tree"; fail=1; }
+          grep -q 'ksun-exports' kernel/Makefile \
+            && { echo "::error::the KernelSU export patch (003) is in the tree"; fail=1; }
+          [ "$fail" -eq 0 ] || exit 1
+          echo "the tree carries none of our patches: 001, 002 and 003 are all absent"
+          {
+            echo "tree_patches: 001, 002 and 003 all absent, the modules are built from the stock tree"
+            echo "abi_basis: stock source at the pinned commit plus the stock config, no kABI patch"
+          } >> "$WORK/run-info.txt"
 
       - name: Configure for the modules
         run: |

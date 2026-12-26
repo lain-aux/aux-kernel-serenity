@@ -13,4 +13,18 @@ for f in /sys/fs/pstore/*; do
   [ -f "$f" ] || continue
   cp -f "$f" "$BOOT/pstore-late-$(basename "$f")" 2>/dev/null
 done
+
+# The boot completed, so the modules did not take the phone down: clear the counter
+# post-fs-data raised. A boot that never reaches this line leaves it raised, and two
+# of those in a row stop the modules from loading at all.
+i=0
+while [ "$i" -lt 60 ]; do
+  if [ "$(getprop sys.boot_completed 2>/dev/null)" = "1" ]; then
+    echo 0 > "$STATE/boot-attempts" 2>/dev/null
+    echo "boot completed, the boot counter is cleared" >> "$BOOT/modules.txt"
+    break
+  fi
+  sleep 2
+  i=$((i + 1))
+done
 exit 0
