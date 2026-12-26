@@ -346,9 +346,14 @@ jobs:
               echo "created an empty $value ($cfg names it and kbuild wants it to exist)"
             fi
           done
+          # The stock kernel's symbols, as the dump a mixed build uses: kbuild reads
+          # vmlinux.symvers for the symbols of a kernel it is not compiling, which is
+          # exactly what these modules are built against. Module.symvers gets the same
+          # table so the final link sees it too.
           python3 "$KERNEL_REPO/tools/symvers-from-exports.py" \
-            "$KERNEL_REPO/stock-exports.txt" > Module.symvers
-          echo "Module.symvers: $(wc -l < Module.symvers) symbols, from the stock kernel"
+            "$KERNEL_REPO/stock-exports.txt" > vmlinux.symvers
+          cp vmlinux.symvers Module.symvers
+          echo "vmlinux.symvers: $(wc -l < vmlinux.symvers) symbols, from the stock kernel"
           echo "--- compiling the four modules"
           make -j"$(nproc)" ARCH=arm64 LLVM="$LLVM" KBUILD_BUILTIN= \
             drivers/net/macvlan.ko \
