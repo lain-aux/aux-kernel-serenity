@@ -332,16 +332,20 @@ jobs:
           # No tail here: when this fails, the error line is the one that matters and
           # a truncated log is what cost a run already.
           make -j"$(nproc)" ARCH=arm64 LLVM="$LLVM" modules_prepare 2>&1 | tee "$WORK/modules_prepare.log"
-          # The stock config sets CONFIG_UNUSED_KSYMS_WHITELIST, and kbuild wants that
-          # file to exist even when only modules are built (it is a prerequisite of
-          # modules-only.symvers). No kernel is built here, so the list itself changes
-          # nothing; it only has to be there.
-          whitelist=$(sed -n 's/^CONFIG_UNUSED_KSYMS_WHITELIST="\(.*\)"$/\1/p' .config)
-          if [ -n "$whitelist" ] && [ ! -f "$whitelist" ]; then
-            mkdir -p "$(dirname "$whitelist")"
-            : > "$whitelist"
-            echo "created an empty ksymbol whitelist at $whitelist (no kernel is built, so it is only a prerequisite)"
-          fi
+          # Two options in the stock config name files, and kbuild lists them as
+          # prerequisites of modules-only.symvers even when only modules are built. No
+          # kernel is built here, so their contents change nothing; they only have to
+          # exist. Empty is the permissive reading of both: no symbol is kept back and
+          # no module is protected, which is the direction that cannot refuse a load.
+          for cfg in CONFIG_UNUSED_KSYMS_WHITELIST CONFIG_MODULE_SIG_PROTECT_LIST; do
+            value=$(sed -n "s/^${cfg}=\"\\([^\"]*\\)\"$/\\1/p" .config)
+            [ -n "$value" ] || continue
+            if [ ! -f "$value" ]; then
+              mkdir -p "$(dirname "$value")"
+              : > "$value"
+              echo "created an empty $value ($cfg names it and kbuild wants it to exist)"
+            fi
+          done
           python3 "$KERNEL_REPO/tools/symvers-from-exports.py" \
             "$KERNEL_REPO/stock-exports.txt" > Module.symvers
           echo "Module.symvers: $(wc -l < Module.symvers) symbols, from the stock kernel"
