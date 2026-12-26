@@ -307,17 +307,20 @@ jobs:
         run: |
           set -euo pipefail
           cd "$SRC"
+          df -h . | tail -1
           echo "--- preparing the tree (no kernel objects are compiled)"
-          time make -j"$(nproc)" ARCH=arm64 LLVM="$LLVM" modules_prepare 2>&1 | tail -15
+          # No tail here: when this fails, the error line is the one that matters and
+          # a truncated log is what cost a run already.
+          make -j"$(nproc)" ARCH=arm64 LLVM="$LLVM" modules_prepare 2>&1 | tee "$WORK/modules_prepare.log"
           python3 "$KERNEL_REPO/tools/symvers-from-exports.py" \
             "$KERNEL_REPO/stock-exports.txt" > Module.symvers
           echo "Module.symvers: $(wc -l < Module.symvers) symbols, from the stock kernel"
           echo "--- compiling the four modules"
-          time make -j"$(nproc)" ARCH=arm64 LLVM="$LLVM" KBUILD_BUILTIN= \
+          make -j"$(nproc)" ARCH=arm64 LLVM="$LLVM" KBUILD_BUILTIN= \
             drivers/net/macvlan.ko \
             net/ipv6/netfilter/ip6table_nat.ko \
             net/ipv6/netfilter/ip6t_MASQUERADE.ko \
-            drivers/misc/ntsync.ko 2>&1 | tail -30
+            drivers/misc/ntsync.ko 2>&1 | tee "$WORK/modules_build.log"
           echo "--- built:"
           ls -l drivers/net/macvlan.ko \
                 net/ipv6/netfilter/ip6table_nat.ko \
@@ -405,6 +408,8 @@ jobs:
             work/config-verify.txt
             work/run-info.txt
             work/modules-built.txt
+            work/modules_prepare.log
+            work/modules_build.log
             work/want-vermagic.txt
             work/dropped-options.txt
           if-no-files-found: error
