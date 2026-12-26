@@ -42,7 +42,8 @@ the third session below.* Before that, two attempts, both ending in a black scre
 
 The published stage 0 test image is wrapped on the **init_boot header** (OS_VERSION
 17.0.0, RAMDISK_SZ 2,921,396) with our kernel in it. init_boot never carries a kernel,
-so that shape is untested, and it is the first suspect.
+so that shape was the first suspect. It was not the answer: the third session below
+shows the black screens were the module crcs.
 
 ## The three candidates, in order
 
@@ -169,10 +170,14 @@ there yet; it reads `arch/arm64/boot/Image` now.
 **Proven, on the device.** He flashed stage 6 and reports: `uname -r` reads
 `6.18.21-android17-5-aux`, `/dev/ntsync` exists with no module loaded, and the
 Droidspaces requirements check is all green, macvlan, IPv6 NAT and user namespaces
-included. That is the first kernel we built that runs on this phone. It also settles
-the morning's two open questions: the wrapper is sound when the image is flashed
-rather than handed to `fastboot boot`, and stage 0's black screen was that path, not
-the kernel.
+included. That is the first kernel we built that runs Android on this phone, and the
+first time the whole option set has been on it at once.
+
+**What the black screens were.** The module crcs, not the wrapper and not AVB. Stage 0
+with the crc rewrite reached a root shell through `fastboot boot`, and stage 6 boots
+Android from the boot partition, both in the stock wrapper with its OEM vbmeta structs
+intact. The two failures before the rewrite were the phone's vendor modules refusing
+`sprd_ssmh` over `module_layout`, which first-stage init treats as fatal.
 
 **What it took.** The crc rewrite is what makes the phone's own modules load: they
 compare symbol crcs, our build computes them from its own DWARF, and writing the stock
