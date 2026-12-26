@@ -894,9 +894,14 @@ jobs:
           # flags: same_magic() skips the release part when a module carries crcs, which
           # every vendor module does. So that part is what has to match the phone's.
           if [ -n "${STOCK_RELEASE:-}" ] && [ -f "$WORK/stock/kernel" ]; then
-            stock_flags=$(strings -a "$WORK/stock/kernel" | grep -m1 "^${STOCK_RELEASE} " | sed "s/^${STOCK_RELEASE}//")
-            built_flags=$(strings -a "$WORK/Image" | grep -m1 "^${built_release} " | sed "s/^${built_release}//")
+            # The built Image is still in the tree here; $WORK/Image is only made below.
+            stock_flags=$(strings -a "$WORK/stock/kernel" | grep -m1 "^${STOCK_RELEASE} " | sed "s/^${STOCK_RELEASE}//" || true)
+            built_flags=$(strings -a arch/arm64/boot/Image | grep -m1 "^${built_release} " | sed "s/^${built_release}//" || true)
             echo "vermagic flags: phone [$stock_flags] built [$built_flags]"
+            if [ -z "$stock_flags" ] || [ -z "$built_flags" ]; then
+              echo "::error::no vermagic string found in one of the two kernels (phone [$stock_flags] built [$built_flags])"
+              exit 1
+            fi
             if [ "$stock_flags" != "$built_flags" ]; then
               echo "::error::the vermagic flags differ from the phone's; the vendor modules would refuse to load"
               exit 1
