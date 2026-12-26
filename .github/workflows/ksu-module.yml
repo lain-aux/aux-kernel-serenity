@@ -296,29 +296,46 @@ jobs:
           cp .config "$WORK/config-modules"
           echo "configured for the modules"
 
-      - name: Build the modules
+      # Modules only. A full kernel build is what `make modules` does, because
+      # CONFIG_DEBUG_INFO_BTF_MODULES makes modules depend on vmlinux; the four
+      # modules here do not need vmlinux, only a prepared tree and the crcs of the
+      # kernel they will load on. KBUILD_BUILTIN= keeps the descend to the module
+      # objects, and Module.symvers is built from the stock kernel's own table so
+      # modpost writes the stock crcs into __versions instead of compiling a kernel
+      # to learn them.
+      - name: Build the four modules only
         run: |
           set -euo pipefail
           cd "$SRC"
-          # `modules` depends on vmlinux, so this is a full kernel build; the modules
-          # cannot be built against a kernel that was never built.
-          time make -j"$(nproc)" ARCH=arm64 LLVM="$LLVM" modules 2>&1 | tail -40
-          echo "--- modules built:"
-          find . -name '*.ko' -printf '%p %s\n' | sort | tee "$WORK/modules-built.txt"
-          echo "modules_built: $(wc -l < "$WORK/modules-built.txt")" >> "$WORK/run-info.txt"
+          echo "--- preparing the tree (no kernel objects are compiled)"
+          time make -j"$(nproc)" ARCH=arm64 LLVM="$LLVM" modules_prepare 2>&1 | tail -15
+          python3 "$KERNEL_REPO/tools/symvers-from-exports.py" \
+            "$KERNEL_REPO/stock-exports.txt" > Module.symvers
+          echo "Module.symvers: $(wc -l < Module.symvers) symbols, from the stock kernel"
+          echo "--- compiling the four modules"
+          time make -j"$(nproc)" ARCH=arm64 LLVM="$LLVM" KBUILD_BUILTIN= \
+            drivers/net/macvlan.ko \
+            net/ipv6/netfilter/ip6table_nat.ko \
+            net/ipv6/netfilter/ip6t_MASQUERADE.ko \
+            drivers/misc/ntsync.ko 2>&1 | tail -30
+          echo "--- built:"
+          ls -l drivers/net/macvlan.ko \
+                net/ipv6/netfilter/ip6table_nat.ko \
+                net/ipv6/netfilter/ip6t_MASQUERADE.ko \
+                drivers/misc/ntsync.ko | tee "$WORK/modules-built.txt"
+          echo "modules_built: 4" >> "$WORK/run-info.txt"
+          echo "build_scope: modules only, no kernel image compiled" >> "$WORK/run-info.txt"
 
       - name: Collect and check the modules against the stock kernel
         run: |
           set -euo pipefail
           cd "$SRC"
           mkdir -p "$WORK/ko"
-          declare -a want=(
-            drivers/net/macvlan.ko
-            net/ipv6/netfilter/ip6table_nat.ko
-            net/ipv6/netfilter/ip6t_MASQUERADE.ko
-            drivers/misc/ntsync.ko
-          )
-          for rel in "${want[@]}"; do
+          for rel in \
+            drivers/net/macvlan.ko \
+            net/ipv6/netfilter/ip6table_nat.ko \
+            net/ipv6/netfilter/ip6t_MASQUERADE.ko \
+            drivers/misc/ntsync.ko; do
             [ -f "$rel" ] || { echo "::error::$rel was not built"; exit 1; }
             cp "$rel" "$WORK/ko/"
           done
