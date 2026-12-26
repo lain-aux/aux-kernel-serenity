@@ -1134,6 +1134,7 @@ jobs:
             work/unpack-new.log
             work/repack.log
             work/stock-boot.sha256
+            work/stock-boot.img
             work/serenity-kernel-*.zip
 
       - name: Upload the repacked boot image

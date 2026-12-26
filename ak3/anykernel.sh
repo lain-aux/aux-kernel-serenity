@@ -63,15 +63,41 @@ release_of() { # <file>
   } | grep -a -m1 -o 'Linux version [^ ]*' | sed 's/^Linux version //';
 }
 
-check_sdcard() {
-  ui_print " " "checking /sdcard";
-  if ! ( : > /sdcard/.ak3-write-test ) 2>/dev/null; then
-    ui_print " " "/sdcard is not writable, trying to mount /data";
-    mount /data 2>/dev/null || mount -o rw /data 2>/dev/null;
-    ( : > /sdcard/.ak3-write-test ) 2>/dev/null \
-      || abort " " "/sdcard is not writable, so the backup cannot be written. Nothing has been flashed.";
-  fi;
-  rm -f /sdcard/.ak3-write-test;
+# choose_backup_location <need_kb>
+# /sdcard first, then /tmp, then /cache. A phone with file-based encryption often has
+# /sdcard unreadable in recovery, and a backup that cannot be written is not a reason
+# to refuse to flash when another location has room. Only when none of the three can
+# take it does this give up, and then nothing has been written yet.
+choose_backup_location() {
+  local need=$1 base avail_kb;
+  for base in /sdcard /tmp /cache; do
+    [ -d "$base" ] || { ui_print " " "$base: not present"; continue; }
+    if ! ( : > "$base/.ak3-write-test" ) 2>/dev/null; then
+      if [ "$base" = /sdcard ]; then
+        ui_print " " "/sdcard is not writable, trying to mount /data";
+        mount /data 2>/dev/null || mount -o rw /data 2>/dev/null;
+      fi;
+      if ! ( : > "$base/.ak3-write-test" ) 2>/dev/null; then
+        ui_print " " "$base: not writable";
+        continue;
+      fi;
+    fi;
+    rm -f "$base/.ak3-write-test";
+    avail_kb=$(df -k "$base" 2>/dev/null | awk 'NR==2 {print $4}');
+    if [ -z "$avail_kb" ]; then
+      ui_print " " "$base: cannot read free space";
+      continue;
+    fi;
+    ui_print " " "$base: $((avail_kb / 1024)) MB free, backup needs $((need / 1024)) MB";
+    if [ "$avail_kb" -lt "$need" ]; then
+      ui_print " " "$base: not enough room";
+      continue;
+    fi;
+    backup_place=$base;
+    backup_root="$base/ak3-backup-$(date +%Y%m%d-%H%M%S)";
+    return 0;
+  done;
+  return 1;
 }
 
 backup_partition() { # <partition name> <label>
@@ -94,6 +120,7 @@ backup_partition() { # <partition name> <label>
       || abort " " "the backup of $1$SLOT does not hash to the partition. Nothing has been flashed.";
   fi;
   echo "$1$SLOT $dev $size sha256=$sum $out" >> "$backup_root/MANIFEST.txt";
+  ui_print " " "  $out: $size bytes sha256 ${sum:-unavailable}";
   sync;
 }
 
@@ -110,8 +137,6 @@ if [ "$expected_release" ]; then
     || abort " " "the Image in this zip is ${image_release:-unreadable} but the zip says $expected_release. Nothing has been flashed.";
 fi;
 
-check_sdcard;
-
 # work out the space before writing anything
 need=0;
 for part in boot init_boot; do
@@ -120,15 +145,18 @@ for part in boot init_boot; do
   size=$(partition_bytes "$dev") || abort " " "cannot read the size of $dev. Nothing has been flashed.";
   need=$((need + size));
 done;
-avail_kb=$(df -k /sdcard 2>/dev/null | awk 'NR==2 {print $4}');
-[ "$avail_kb" ] || abort " " "cannot read the free space on /sdcard. Nothing has been flashed.";
 need_kb=$((need / 1024 + 65536));
-ui_print " " "backup needs $((need_kb / 1024)) MB, /sdcard has $((avail_kb / 1024)) MB free";
-[ "$avail_kb" -gt "$need_kb" ] \
-  || abort " " "not enough free space on /sdcard for the backup. Nothing has been flashed.";
+
+choose_backup_location "$need_kb" \
+  || abort " " "no writable location with room for the backup: tried /sdcard, /tmp and /cache. Nothing has been flashed.";
+ui_print " " "backing up to $backup_place";
+case "$backup_place" in
+  /tmp) ui_print " " "NOTE: /tmp is RAM. This backup will NOT survive a reboot. Copy it off the phone before you reboot.";;
+esac;
 
 mkdir -p "$backup_root" || abort " " "cannot create $backup_root. Nothing has been flashed.";
 echo "# backup taken $(date -u +%Y-%m-%dT%H:%M:%SZ) from slot $SLOT" > "$backup_root/MANIFEST.txt";
+echo "# location: $backup_place" >> "$backup_root/MANIFEST.txt";
 echo "# kernel being flashed: ${image_release:-unknown}" >> "$backup_root/MANIFEST.txt";
 
 backup_partition boot boot;
@@ -154,7 +182,10 @@ ui_print " " "slot:      $SLOT";
 ui_print " " "written:   $BLOCK";
 ui_print " " "before:    ${before_release:-unknown}";
 ui_print " " "after:     ${after_release:-unknown}";
-ui_print " " "backup:    $backup_root";
+ui_print " " "backup:    $backup_root (on $backup_place)";
+if [ "$backup_place" = /tmp ]; then
+  ui_print " " "NOTE: that backup is in RAM and is lost on reboot. Copy it off the phone first.";
+fi;
 ui_print " " "init_boot was backed up and not written";
 ui_print " " "vendor_boot was not backed up and not written: this zip never touches it";
 if [ "$after_release" ] && [ "$image_release" ] && [ "$after_release" != "$image_release" ]; then

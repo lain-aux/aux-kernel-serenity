@@ -165,6 +165,13 @@ a copy while this is being tried. Only then does it repack and flash, and afterw
 it reads the partition back and prints the release string it now carries next to the
 one it had before.
 
+The backup goes to the first of `/sdcard`, `/tmp` and `/cache` that is writable and has
+room, because a phone with file-based encryption often has `/sdcard` unreadable in
+recovery and that is not a reason to refuse to flash when another location will take
+it. Only when none of the three can does the zip stop, and then nothing has been
+written. It says which location it used and prints each file's size and sha256; when it
+lands in `/tmp` it says plainly that the backup is in RAM and will not survive a reboot.
+
 `BLOCK=boot`, never `auto`: AK3's auto list tries `init_boot` first on devices that
 have one, and on this phone `init_boot` holds the ramdisk and KernelSU. `vendor_boot`
 is not backed up and not written, because the zip never touches it, and the zip
