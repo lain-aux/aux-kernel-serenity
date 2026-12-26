@@ -1,4 +1,4 @@
-name: KSU module for macvlan, IPv6 NAT and ntsync
+name: KSU module for macvlan and ntsync
 
 # Builds the modules Droidspaces needs but the phone's kernel does not have, as
 # loadable modules, from the phone's own kernel source and config, and packs them as
@@ -304,9 +304,6 @@ jobs:
             | tee "$WORK/config-verify.txt"
           grep -q '^CONFIG_MACVLAN=m$' .config || { echo "::error::CONFIG_MACVLAN is not m"; exit 1; }
           grep -q '^CONFIG_NTSYNC=m$' .config || { echo "::error::CONFIG_NTSYNC is not m"; exit 1; }
-          grep -q '^CONFIG_IP6_NF_NAT=m$' .config || { echo "::error::CONFIG_IP6_NF_NAT is not m"; exit 1; }
-          grep -q '^CONFIG_IP6_NF_TARGET_MASQUERADE=m$' .config \
-            || { echo "::error::CONFIG_IP6_NF_TARGET_MASQUERADE is not m"; exit 1; }
           grep -q '^CONFIG_MODVERSIONS=y$' .config || { echo "::error::MODVERSIONS is off"; exit 1; }
           diff "$WORK/stock-config" .config > "$WORK/config.diff" || true
           python3 "$KERNEL_REPO/tools/dropped-options.py" "$WORK/stock-config" .config \
@@ -341,15 +338,10 @@ jobs:
           echo "--- compiling the four modules"
           make -j"$(nproc)" ARCH=arm64 LLVM="$LLVM" KBUILD_BUILTIN= \
             drivers/net/macvlan.ko \
-            net/ipv6/netfilter/ip6table_nat.ko \
-            net/ipv6/netfilter/ip6t_MASQUERADE.ko \
             drivers/misc/ntsync.ko 2>&1 | tee "$WORK/modules_build.log"
           echo "--- built:"
-          ls -l drivers/net/macvlan.ko \
-                net/ipv6/netfilter/ip6table_nat.ko \
-                net/ipv6/netfilter/ip6t_MASQUERADE.ko \
-                drivers/misc/ntsync.ko | tee "$WORK/modules-built.txt"
-          echo "modules_built: 4" >> "$WORK/run-info.txt"
+          ls -l drivers/net/macvlan.ko drivers/misc/ntsync.ko | tee "$WORK/modules-built.txt"
+          echo "modules_built: 2" >> "$WORK/run-info.txt"
           echo "build_scope: modules only, no kernel image compiled" >> "$WORK/run-info.txt"
 
       - name: Collect and check the modules against the stock kernel
@@ -357,11 +349,7 @@ jobs:
           set -euo pipefail
           cd "$SRC"
           mkdir -p "$WORK/ko"
-          for rel in \
-            drivers/net/macvlan.ko \
-            net/ipv6/netfilter/ip6table_nat.ko \
-            net/ipv6/netfilter/ip6t_MASQUERADE.ko \
-            drivers/misc/ntsync.ko; do
+          for rel in drivers/net/macvlan.ko drivers/misc/ntsync.ko; do
             [ -f "$rel" ] || { echo "::error::$rel was not built"; exit 1; }
             cp "$rel" "$WORK/ko/"
           done
@@ -405,7 +393,7 @@ jobs:
           set -euo pipefail
           cd "$WORK"
           {
-            echo "### KSU module: macvlan, IPv6 NAT, ntsync"
+            echo "### KSU module: macvlan and ntsync"
             echo
             echo "built for the stock kernel release $(sed -n 's/^stock_release: //p' run-info.txt)"
             echo

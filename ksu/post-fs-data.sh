@@ -10,7 +10,7 @@
 MODDIR=${0%/*}
 STATE=/data/auxmod
 LOG=$STATE/last-load.log
-MODULES="macvlan.ko ip6table_nat.ko ip6t_MASQUERADE.ko ntsync.ko"
+MODULES="macvlan.ko ntsync.ko"
 
 mkdir -p "$STATE/boots" 2>/dev/null
 : > "$LOG" 2>/dev/null
