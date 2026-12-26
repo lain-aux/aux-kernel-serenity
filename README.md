@@ -147,6 +147,27 @@ without them ksuinit cannot load it and root is gone. The module carries a zero-
 `__versions`, so only the names have to resolve, not crcs, which is why plain
 declarations in one file are enough.
 
+## The boot bisect
+
+`bisect-stage` holds one number and the workflow builds that stage of the option set,
+so a push that changes the file builds the next rung and nothing needs dispatching.
+`stage-config.py` holds the groups.
+
+| stage | what it adds |
+| --- | --- |
+| 0 | nothing: the phone's own config, built and repacked untouched |
+| 1 | the namespaces: IPC_NS, PID_NS, USER_NS, NAMESPACES, UTS_NS, TIME_NS, NET_NS, CGROUPS |
+| 2 | SYSVIPC and POSIX_MQUEUE, **without** the kABI patch |
+| 3 | the same options plus the kABI patch, so the difference is the patch alone |
+| 4 | DEVTMPFS |
+| 5 | the netfilter set, MACVLAN, IP_SET |
+| 6 | TMPFS_POSIX_ACL, TMPFS_XATTR, OVERLAY_FS, NTSYNC, and the KernelSU exports |
+
+Every stage is booted with `fastboot boot boot.img`, which loads the image into RAM and
+writes nothing, so a stage that does not boot costs a reboot. Stage 0 exists because a
+build that fails at stage 0 is the pipeline, not an option: it is the phone's config,
+unchanged, through our toolchain and our repack.
+
 ## The flash zip
 
 The run builds `serenity-kernel-<release>.zip` with AnyKernel3, pinned to

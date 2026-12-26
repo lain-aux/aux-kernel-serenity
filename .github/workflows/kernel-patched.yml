@@ -102,6 +102,17 @@ jobs:
           } > "$WORK/run-info.txt"
           cat "$WORK/run-info.txt"
 
+      # Which stage of the boot bisect this run builds. The file is the switch: a push
+      # that changes it builds that stage, so no workflow dispatch is needed.
+      - name: Read the bisect stage
+        run: |
+          set -euo pipefail
+          stage=$(tr -dc '0-9' < "$KERNEL_REPO/bisect-stage" 2>/dev/null || true)
+          [ -n "$stage" ] || stage=6
+          echo "BISECT_STAGE=$stage" >> "$GITHUB_ENV"
+          echo "bisect_stage: $stage" >> "$WORK/run-info.txt"
+          echo "bisect stage: $stage"
+
       # The compiler and the Rust toolchain are the ones this kernel's own branch
       # pins: bazel/constants.scl in the tree names CLANG_VERSION=r584948c and
       # RUSTC_VERSION=1.91.1.p3. clang-r584948c is in platform/prebuilts/clang/host/
@@ -514,7 +525,8 @@ jobs:
             fi
           } >> "$WORK/run-info.txt"
 
-      - name: Export the symbols the phone's modules import
+      - name: Export the IPC namespace symbols
+        if: env.BISECT_STAGE != '0'
         # Two things, both about symbols this tree does not export.
         #
         # 002: drivers/android/binder/rust_binderfs.c compares against init_ipc_ns and
@@ -529,25 +541,40 @@ jobs:
           set -euo pipefail
           cd "$SRC"
           patch -p1 --batch --forward < "$KERNEL_REPO/patches/002.export-ipc-ns-symbols.patch"
-          patch -p1 --batch --forward < "$KERNEL_REPO/patches/003.export-for-the-kernelsu-module.patch"
           grep -q '^EXPORT_SYMBOL_GPL(init_ipc_ns);' ipc/msgutil.c \
             || { echo "::error::init_ipc_ns is not exported"; exit 1; }
           grep -q '^EXPORT_SYMBOL_GPL(put_ipc_ns);' ipc/namespace.c \
             || { echo "::error::put_ipc_ns is not exported"; exit 1; }
+          echo "exported init_ipc_ns and put_ipc_ns for modules"
+        # Stage 0 builds the phone's config untouched, and IPC_NS is off there, so
+        # neither symbol exists to export.
+
+      - name: Export the symbols the KernelSU module imports
+        # Only in the full build: the bisect stages exist to find what breaks the
+        # boot, and a wider export table cannot break it.
+        if: env.BISECT_STAGE == '6'
+        run: |
+          set -euo pipefail
+          cd "$SRC"
+          patch -p1 --batch --forward < "$KERNEL_REPO/patches/003.export-for-the-kernelsu-module.patch"
           grep -q 'ksun-exports.o' kernel/Makefile \
             || { echo "::error::kernel/ksun-exports.c is not built"; exit 1; }
           exported=$(grep -c '^EXPORT_FOR_KSU(' kernel/ksun-exports.c)
           [ "$exported" -eq 62 ] \
             || { echo "::error::kernel/ksun-exports.c exports $exported symbols, expected 62"; exit 1; }
-          echo "exported init_ipc_ns, put_ipc_ns and $exported KernelSU symbols"
+          echo "exported $exported KernelSU symbols"
 
       - name: Apply the kABI patch
-        # Only for the fallback path: a gki_defconfig base has SYSVIPC off, and turning
-        # it on unpatched moves struct task_struct. With the phone's own config it is
-        # already on, and the patch would move the struct away from the phone's layout.
+        # Stage 2 is the test of what this patch does: SYSVIPC on, no patch. Stage 3
+        # adds it, so the difference between the two builds is the patch alone.
         if: env.SKIP_KABI_PATCH != 'true'
         run: |
           set -euo pipefail
+          if ! python3 "$KERNEL_REPO/stage-config.py" --stage "$BISECT_STAGE" --patch-001; then
+            echo "stage $BISECT_STAGE: the kABI patch is not applied"
+            echo "kabi_patch: not applied at stage $BISECT_STAGE" >> "$WORK/run-info.txt"
+            exit 0
+          fi
           patch_file="$KERNEL_REPO/patches/001.GKI-6.12-or-above-fix_sysvipc_kabi.patch"
           cd "$SRC"
           patch -p1 --batch --forward < "$patch_file" \
@@ -562,10 +589,17 @@ jobs:
         run: |
           set -euo pipefail
           cd "$SRC"
-          fragments=("$KERNEL_REPO/gki-fragment.conf")
-          if [ "$ENABLE_NTSYNC" != "true" ]; then
-            grep -v '^CONFIG_NTSYNC=' "$KERNEL_REPO/gki-fragment.conf" > "$WORK/fragment.conf"
-            fragments=("$WORK/fragment.conf")
+          fragments=()
+          if [ "$BISECT_STAGE" != "0" ]; then
+            python3 "$KERNEL_REPO/stage-config.py" --stage "$BISECT_STAGE" --out "$WORK/fragment.conf"
+            if [ "$ENABLE_NTSYNC" != "true" ]; then
+              grep -v '^CONFIG_NTSYNC=' "$WORK/fragment.conf" > "$WORK/fragment-nontsync.conf"
+              fragments+=("$WORK/fragment-nontsync.conf")
+            else
+              fragments+=("$WORK/fragment.conf")
+            fi
+          else
+            echo "stage 0: no options are added, the phone's config is built as it is"
           fi
           if [ -f "$WORK/boot-version.conf" ]; then
             fragments+=("$WORK/boot-version.conf")
@@ -582,8 +616,10 @@ jobs:
           fi
           cp .config "$WORK/base.config"
 
-          echo "--- applying the Droidspaces option list"
-          python3 "$KERNEL_REPO/apply-config.py" --defconfig .config "${fragment_args[@]}"
+          if [ "${#fragment_args[@]}" -gt 0 ]; then
+            echo "--- applying the option list for stage $BISECT_STAGE"
+            python3 "$KERNEL_REPO/apply-config.py" --defconfig .config "${fragment_args[@]}"
+          fi
           make ARCH=arm64 LLVM="$LLVM" olddefconfig
 
           # GKI builds trim exported symbols down to the KMI symbol list. If the
@@ -604,8 +640,12 @@ jobs:
           sed -n '1,80p' "$WORK/config.diff"
 
           echo "--- checking the built .config kept what was asked for"
-          python3 "$KERNEL_REPO/apply-config.py" --verify .config "${fragment_args[@]}" \
-            | tee "$WORK/config-verify.txt"
+          if [ "${#fragment_args[@]}" -gt 0 ]; then
+            python3 "$KERNEL_REPO/apply-config.py" --verify .config "${fragment_args[@]}" \
+              | tee "$WORK/config-verify.txt"
+          else
+            echo "stage 0: nothing was asked for" | tee "$WORK/config-verify.txt"
+          fi
           # The phone's kernel is a 4K-page kernel (its release string ends in -4k),
           # and page size changes struct layouts, so the wrong one is an ABI break.
           grep -qx 'CONFIG_ARM64_4K_PAGES=y' .config \
