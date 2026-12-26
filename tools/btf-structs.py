@@ -81,21 +81,26 @@ def parse(path):
         tid += 1
     return out
 
-a = parse(sys.argv[1])
-b = parse(sys.argv[2])
-common = set(a) & set(b)
-same = [n for n in common if a[n] == b[n]]
-diff = [n for n in common if a[n] != b[n]]
-print(f'{sys.argv[1]}: {len(a)} structs/unions   {sys.argv[2]}: {len(b)}')
-print(f'common: {len(common)}   identical layout: {len(same)}   different: {len(diff)}')
-for n in sorted(diff)[:15]:
-    print(f'  DIFFERS {n}: sizes {a[n][1]} vs {b[n][1]}, members {len(a[n][2])} vs {len(b[n][2])}')
-if diff:
-    print(f'{len(diff)} structs differ')
-    sys.exit(1)
-for n in ('net_device', 'module', 'miscdevice', 'nf_hook_ops', 'net', 'sk_buff',
-          'task_struct', 'file'):
-    if n in a and n in b:
-        verdict = 'identical' if a[n] == b[n] else 'DIFFERS'
-        print(f'  {n:14s} {verdict}, {a[n][1]} bytes')
-sys.exit(0)
+def main():
+    a = parse(sys.argv[1])
+    b = parse(sys.argv[2])
+    common = set(a) & set(b)
+    same = [n for n in common if a[n] == b[n]]
+    diff = [n for n in common if a[n] != b[n]]
+    print(f'{sys.argv[1]}: {len(a)} structs/unions   {sys.argv[2]}: {len(b)}')
+    print(f'common: {len(common)}   identical layout: {len(same)}   different: {len(diff)}')
+    for n in sorted(diff)[:15]:
+        print(f'  DIFFERS {n}: sizes {a[n][1]} vs {b[n][1]}, members {len(a[n][2])} vs {len(b[n][2])}')
+    if diff:
+        print(f'{len(diff)} structs differ')
+        sys.exit(1)
+    for n in ('net_device', 'module', 'miscdevice', 'nf_hook_ops', 'net', 'sk_buff',
+              'task_struct', 'file'):
+        if n in a and n in b:
+            verdict = 'identical' if a[n] == b[n] else 'DIFFERS'
+            print(f'  {n:14s} {verdict}, {a[n][1]} bytes')
+    sys.exit(0)
+
+
+if __name__ == '__main__':
+    main()

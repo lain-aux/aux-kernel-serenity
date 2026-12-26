@@ -17,6 +17,8 @@ on:
   push:
     branches: [main]
     paths:
+      # The stage file is the switch for the ladder: changing it has to build.
+      - 'bisect-stage'
       - '.github/workflows/kernel-patched.yml'
       - 'gki-fragment.conf'
       - 'kmi-check.py'
@@ -70,6 +72,8 @@ jobs:
       VENDOR_BOOT_URL: ${{ inputs.vendor_boot_url || '' }}
       KERNEL_ONLY: ${{ inputs.kernel_only == true && 'true' || 'false' }}
       ENABLE_NTSYNC: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_ntsync == false && 'false' || 'true' }}
+      # The release string this build names itself, set in gki-fragment.conf.
+      EXPECTED_RELEASE: '6.18.21-android17-5-aux'
       WORK: ${{ github.workspace }}/work
       SRC: ${{ github.workspace }}-src
       KERNEL_REPO: ${{ github.workspace }}
@@ -494,8 +498,15 @@ jobs:
               exit 1
               ;;
           esac
+          # The release string is gki-fragment.conf's business: CONFIG_LOCALVERSION there
+          # names this build (-android17-5-aux). apply-config.py applies fragments in
+          # order and the later one wins, so writing the stock suffix here would silently
+          # undo the fragment's name; the suffix is only the fallback for a fragment that
+          # does not name a release.
+          release_name=$(sed -n 's/^CONFIG_LOCALVERSION="\([^"]*\)"$/\1/p' "$KERNEL_REPO/gki-fragment.conf" | head -1)
+          echo "release name from gki-fragment.conf: '${release_name:-<none, using the stock suffix>}'"
           {
-            echo "CONFIG_LOCALVERSION=\"$suffix\""
+            echo "CONFIG_LOCALVERSION=\"${release_name:-$suffix}\""
             echo "# CONFIG_LOCALVERSION_AUTO is not set"
           } > "$WORK/boot-version.conf"
           cat "$WORK/boot-version.conf"
@@ -861,14 +872,29 @@ jobs:
           cd "$SRC"
           # Modules are built for one reason: Module.symvers, the crc table the ABI
           # check compares against, is only written when modules are built.
-          make ARCH=arm64 LLVM="$LLVM" -j"$(nproc)" Image modules
+          # LOCALVERSION is set to nothing on purpose: scripts/setlocalversion only
+          # appends its git description or a "+" while LOCALVERSION is unset, and the
+          # release string is ours now (CONFIG_LOCALVERSION in the fragment).
+          LOCALVERSION= make ARCH=arm64 LLVM="$LLVM" -j"$(nproc)" Image modules
           ls -l arch/arm64/boot/Image
           built_release=$(cat include/config/kernel.release)
           echo "kernel release: $built_release"
-          if [ -n "${STOCK_RELEASE:-}" ] && [ "$built_release" != "$STOCK_RELEASE" ]; then
-            echo "::error::built release $built_release does not match the phone's $STOCK_RELEASE"
-            echo "The vendor modules check vermagic exactly; this image would not load them." >&2
+          if [ "$built_release" != "$EXPECTED_RELEASE" ]; then
+            echo "::error::built release $built_release, expected $EXPECTED_RELEASE"
+            echo "The name is deliberate; see CONFIG_LOCALVERSION in gki-fragment.conf." >&2
             exit 1
+          fi
+          # What the vendor modules actually compare is the rest of the vermagic, the
+          # flags: same_magic() skips the release part when a module carries crcs, which
+          # every vendor module does. So that part is what has to match the phone's.
+          if [ -n "${STOCK_RELEASE:-}" ] && [ -f "$WORK/stock/kernel" ]; then
+            stock_flags=$(strings -a "$WORK/stock/kernel" | grep -m1 "^${STOCK_RELEASE} " | sed "s/^${STOCK_RELEASE}//")
+            built_flags=$(strings -a "$WORK/Image" | grep -m1 "^${built_release} " | sed "s/^${built_release}//")
+            echo "vermagic flags: phone [$stock_flags] built [$built_flags]"
+            if [ "$stock_flags" != "$built_flags" ]; then
+              echo "::error::the vermagic flags differ from the phone's; the vendor modules would refuse to load"
+              exit 1
+            fi
           fi
           cp arch/arm64/boot/Image "$WORK/Image"
           sha256sum "$WORK/Image" | tee "$WORK/SHA256SUMS"
@@ -876,6 +902,51 @@ jobs:
             echo "built_release: $built_release"
             echo "image_bytes: $(stat -c %s "$WORK/Image")"
           } >> "$WORK/run-info.txt"
+
+      - name: Install vmlinux-to-elf
+        # crc-from-stock.py reconstructs an ELF out of the raw Image to read its
+        # __ksymtab and kcrctab, and the runner does not ship the tool. It goes to
+        # ~/.local/bin, which is the first place the script looks for it.
+        run: |
+          set -euo pipefail
+          python3 -m pip install --user --break-system-packages vmlinux-to-elf \
+            || python3 -m pip install --user vmlinux-to-elf
+          test -x "$HOME/.local/bin/vmlinux-to-elf" \
+            || { echo "::error::vmlinux-to-elf did not install; the crc rewrite cannot read the Image"; exit 1; }
+          echo "vmlinux-to-elf: $("$HOME/.local/bin/vmlinux-to-elf" --version 2>&1 | head -1 || true)"
+
+      - name: Advertise the stock kernel's symbol crcs
+        # A rebuilt kernel computes different crcs for every struct-taking symbol even
+        # with the phone's exact config: CONFIG_GENDWARFKSYMS hashes the build's own
+        # DWARF, so the numbers are per-build and can never match Google's. On stage 0
+        # of this ladder 6001 of 9114 shared symbols differed, module_layout among
+        # them. The vendor modules carry the stock numbers and the loader compares them
+        # one symbol at a time, so the first module first-stage init loads is refused:
+        #
+        #   sprd_ssmh: disagrees about version of symbol module_layout
+        #   init: Failed to insmod '/lib/modules/sprd_ssmh.ko': Exec format error
+        #
+        # and init treats a module it cannot load as fatal. Writing the stock crcs into
+        # the built Image is what makes those modules load; the next step is what makes
+        # it honest, because what a crc attests is a layout.
+        run: |
+          set -euo pipefail
+          python3 "$KERNEL_REPO/tools/crc-from-stock.py" \
+            "$WORK/Image" "$KERNEL_REPO/stock-exports.txt" "$WORK/Image.crc"
+          mv "$WORK/Image.crc" "$WORK/Image"
+          sha256sum "$WORK/Image" | tee -a "$WORK/SHA256SUMS"
+
+      - name: Gate on the kABI
+        # The crc rewrite above is only honest while the layouts really are the phone's,
+        # so this refuses the build if any struct moved. Size alone is not enough: a
+        # struct can keep its size and still have every member after an insertion point
+        # shifted, which is exactly what SYSVIPC does to task_struct without patch 001.
+        # tools/btf-kabi.py allows added members in task_struct only, requires its size to
+        # stay, and requires every member that exists in both to keep its bit offset.
+        if: env.KERNEL_ONLY != 'true'
+        run: |
+          set -euo pipefail
+          python3 "$KERNEL_REPO/tools/btf-kabi.py" "$WORK/stock/kernel" "$WORK/Image"
 
       - name: ABI check against Google's GKI definition, for the record
         # Informational only. The reference is Google's build with Google's defconfig,
@@ -1006,16 +1077,19 @@ jobs:
         if: env.KERNEL_ONLY != 'true'
         run: |
           set -euo pipefail
-          cd "$WORK/stock"
-          cp kernel kernel.stock
-          cp "$WORK/Image" kernel
-          # magiskboot rebuilds the image from the unpacked tree and keeps the page
-          # size, the header version, the addresses, the dtb and the ramdisk
-          # compression it read, which is the same guarantee ksud's patcher gives:
-          # nothing but the kernel moves.
-          "$MAGISKBOOT" repack ../stock-boot.img ../boot.img 2>&1 | tee "$WORK/repack.log"
-          ls -l ../boot.img
-          sha256sum ../boot.img | tee -a "$WORK/SHA256SUMS"
+          cd "$WORK"
+          # Write the kernel into the stock image rather than letting magiskboot rebuild
+          # the container from the unpacked tree. This phone's stock boot image carries,
+          # after the kernel, two vbmeta structs signed with the OEM key and an AVB
+          # footer pointing at a third; magiskboot rebuilds that tail, drops both
+          # structs and can leave the footer pointing at a region it zeroed. Splicing
+          # keeps every byte of the wrapper as the phone ships it, which is the shape
+          # that first booted on the device, and the verification below still proves
+          # that nothing but the kernel moved.
+          python3 "$KERNEL_REPO/tools/splice-kernel.py" stock-boot.img "$WORK/Image" boot.img \
+            2>&1 | tee "$WORK/repack.log"
+          ls -l boot.img
+          sha256sum boot.img | tee -a "$WORK/SHA256SUMS"
 
       - name: Verify the repacked image
         if: env.KERNEL_ONLY != 'true'

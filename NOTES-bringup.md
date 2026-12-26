@@ -92,3 +92,70 @@ Install `auxmod-ksu-20261226`. It captures `/sys/fs/pstore` and dmesg into
 `/data/auxmod/boots/<timestamp>/` on every boot, five kept. Every panic after that
 leaves its log on the phone without anyone having to ask for it, which is what has
 cost the most time here.
+
+## 26 December, second session: the kernel boots
+
+**Proven.** A kernel we built runs Android on the phone. Stage 0 in the stock wrapper,
+booted with `fastboot boot`, printed its own banner (`#1 SMP PREEMPT Sat Dec 26
+00:53:55 UTC 2026`), reached first-stage init and came up to a root shell. Nothing was
+flashed at any point: `fastboot boot` supplies init_boot's ramdisk (the log shows
+80,592K of initrd), so the whole ladder can run on reboots alone.
+
+**What was blocking it.** First-stage init loads `/lib/modules/sprd_ssmh.ko` and
+treats a module it cannot load as fatal, so one refused module killed PID 1:
+
+    sprd_ssmh: disagrees about version of symbol module_layout
+    init: Failed to insmod '/lib/modules/sprd_ssmh.ko' with args '': Exec format error
+
+That is the modversions symbol-crc comparison in `kernel/module/version.c`
+(`check_version()`), not vermagic and not signing. The vermagic string is byte-identical
+to stock's, both Images have `CONFIG_MODULE_SIG_FORCE` off, and a mismatch prints
+"disagrees about version of symbol" and returns -ENOEXEC, which insmod reports as
+Exec format error.
+
+**Why the crcs differ.** `CONFIG_GENDWARFKSYMS` hashes each build's own DWARF, so the
+numbers are per-build even with the phone's exact config and identical layouts. Read
+back from the two Images: ours exports 9231 symbols, stock 9165, 9114 in common, 3113
+with the same crc (every scalar-only symbol) and 6001 different (every struct-taking
+one), `module_layout` 1714f435 against stock's 60801db3.
+
+**The fix, now in the build.** `tools/crc-from-stock.py` rewrites the built Image's
+kcrctab to the values in `stock-exports.txt`, which is what the vendor modules were
+built against. `tools/btf-kabi.py` is the gate that makes that honest: for every struct
+in both Images, each member that exists in both has to keep its bit offset and the
+struct its size, and members may be added only in `task_struct` (the SYSVIPC kABI
+patch). Size alone would not be enough, because a struct can keep its size while every
+member after an insertion point moves. On stage 0 it reports 11652 shared structs, every
+member where stock has it.
+
+The repack step no longer uses `magiskboot repack`. `tools/splice-kernel.py` writes the
+Image into the stock image and changes nothing else: the stock image keeps two
+OEM-signed vbmeta structs after the kernel and an AVB footer pointing at a third, and
+magiskboot rebuilds that tail, drops both structs and leaves the footer pointing at a
+region it zeroed. Splicing is the shape that booted.
+
+**Still open.** 51 symbols stock exports are missing from ours under the same name, all
+of them Rust kernel symbols whose mangled names embed a crate hash that changes between
+builds. Vendor modules do not reference Rust symbols, so it is not a blocker, but it is
+a real KMI difference. And nothing above stage 0 has been built or booted yet: stages 1
+to 6 are still unproven, and each one now needs a push that changes `bisect-stage`
+(which is finally in the workflow's trigger paths).
+
+**The release string is ours.** `uname -r` reads `6.18.21-android17-5-aux`:
+`CONFIG_LOCALVERSION` carries the whole suffix, `CONFIG_LOCALVERSION_AUTO` is off so
+`scripts/setlocalversion` contributes nothing, and the build passes `LOCALVERSION=` so
+that script does not append its own "+" either. Nothing that loads modules cares.
+`same_magic()` skips the release part of the vermagic whenever a module carries symbol
+crcs, which every vendor module does, so only the flags after it are compared; the
+workflow asserts those flags against the phone's kernel instead of asserting the
+release. First-stage init picks the module directory by major.minor when no directory
+matches the release exactly, so the stock directory in the ramdisk still serves.
+
+**Two things the CI needed that the patch alone did not carry.** `stage-config.py` emits
+only the options its stage lists, so `CONFIG_LOCALVERSION` from `gki-fragment.conf` never
+reached the build; and the step that reproduces the stock release wrote
+`CONFIG_LOCALVERSION` into `boot-version.conf` after the fragment, which wins because
+`apply-config.py` applies fragments in order. The workflow now takes the release name
+from the fragment and keeps the stock suffix only as the fallback.
+`crc-from-stock.py` needs `vmlinux-to-elf`, which the runner does not ship, so a step
+installs it before the crc rewrite.
