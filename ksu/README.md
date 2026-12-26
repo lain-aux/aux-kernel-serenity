@@ -1,30 +1,35 @@
 # auxmod
 
-Two modules the stock kernel does not have, built from the phone's own kernel source
+One module the stock kernel does not have, built from the phone's own kernel source
 and config, plus a crash recorder.
 
 | file | what it is |
 | --- | --- |
-| modules/macvlan.ko | macvlan links, for Droidspaces macvlan mode |
-| modules/ntsync.ko | NT synchronisation primitives for Wine and Proton |
+| modules/ntsync.ko | NT synchronisation primitives for Wine and Proton (`/dev/ntsync`) |
 
-Load order is `macvlan`, `ntsync`. If one fails, the ones loaded in that run are
-unloaded again and the failure, with the kernel's own error, is left in
+If it fails to load, the failure and the kernel's own error are left in
 `/data/auxmod/last-load.log`.
 
 ## What is not here, and why
 
-IPv6 NAT. Its table, `CONFIG_IP6_NF_NAT`, is a module, but a module can only use
-symbols the kernel exports, and this kernel does not export the ip6tables
-registration API: `xt_register_target`, `ip6_tables_register` and `nf_nat_setup_info`
-are absent from its export table because `CONFIG_TRIM_UNUSED_KSYMS` removed every
-symbol nothing on the phone's own module list needs. `ip6table_nat.ko` would fail at
-`insmod` with `Unknown symbol`, so it is not shipped. IPv6 NAT needs a kernel with
-`CONFIG_IP6_NF_NAT` built in.
+macvlan and IPv6 NAT, both for the same reason: a module can only use symbols the
+kernel exports, and this kernel exports only what its own module set needs.
+`CONFIG_TRIM_UNUSED_KSYMS` deletes every other export, so the symbols those two need
+are simply not there:
 
-The MASQUERADE target itself is already in the stock kernel
-(`CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y`), and it registers for IPv6 as well as
-IPv4, so the table is the only missing piece.
+* macvlan.ko needs `dev_forward_skb`, `__dev_forward_skb`, `dev_mc_add_excl`,
+  `ip_check_defrag`, `ndo_dflt_fdb_dump`, `eth_header_cache` and
+  `eth_header_cache_update`. None of the seven is exported, because `CONFIG_MACVLAN`
+  is off on the phone.
+* ip6table_nat.ko needs `xt_register_target`, `ip6_tables_register` and
+  `nf_nat_setup_info`. None of the three is exported either.
+
+Both would load and then die with `Unknown symbol`, so neither is shipped. They need a
+kernel with `CONFIG_MACVLAN` and `CONFIG_IP6_NF_NAT` built in.
+
+The IPv6 MASQUERADE target itself is already in the stock kernel
+(`CONFIG_NETFILTER_XT_TARGET_MASQUERADE=y`, registering for IPv6 as well as IPv4), so
+the table is the only missing piece there.
 
 ## What is on disk
 
@@ -54,5 +59,5 @@ how to try again: `rm /data/auxmod/load-disabled` and reboot.
 
 ## Removing it
 
-`uninstall.sh` unloads in reverse order (ntsync, macvlan). A module in use refuses to
-unload and that is reported rather than forced.
+`uninstall.sh` unloads `ntsync`; a module in use refuses to unload and that is
+reported rather than forced.

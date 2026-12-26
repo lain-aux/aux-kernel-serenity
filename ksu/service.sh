@@ -6,7 +6,7 @@ STATE=/data/auxmod
 BOOT=$(cat "$STATE/current-boot" 2>/dev/null)
 [ -n "$BOOT" ] && [ -d "$BOOT" ] || exit 0
 dmesg > "$BOOT/dmesg-late.txt" 2>/dev/null
-for m in macvlan ntsync; do
+for m in ntsync; do
   grep -q "^$m " /proc/modules 2>/dev/null || echo "not loaded: $m" >> "$BOOT/modules.txt"
 done
 for f in /sys/fs/pstore/*; do

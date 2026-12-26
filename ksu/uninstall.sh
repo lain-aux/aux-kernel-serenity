@@ -6,7 +6,7 @@
 STATE=/data/auxmod
 LOG=$STATE/uninstall.log
 mkdir -p "$STATE" 2>/dev/null
-for m in ntsync macvlan; do
+for m in ntsync; do
   if grep -q "^$m " /proc/modules 2>/dev/null; then
     if rmmod "$m" 2>/dev/null; then
       echo "unloaded $m" | tee -a "$LOG"
