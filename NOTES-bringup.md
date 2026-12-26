@@ -1,0 +1,94 @@
+# Bring-up state, 26 December 2026
+
+Where the kernel work stands, what is published, and what the next step is. Written
+so that whoever picks this up does not have to read a transcript.
+
+## What has been proven
+
+- The kernel builds. Run 51862790505 (commit 983add0) built the full option set from
+  the phone's own config with the pinned toolchain: 154 vendor modules pass the ABI
+  check, 227 of 227 KernelSU symbols are exported, Image sha256 `998acc53...`.
+- The repack is byte-faithful to stock except for the kernel: same size, header
+  differs only in `kernel_size`, both kernels raw at 0x1000 page-aligned, AVB footer
+  consistent. Stock carries two extra alg=2 vbmeta structs after the kernel that
+  magiskboot drops.
+- Stage 0 (the phone's config, nothing added, no patches) builds clean: run
+  51871732097, Image sha256 `80ef6f1f...`, boot.img sha256 `0ae322c6...`. Its config
+  differs from the stock config in `CONFIG_LOCALVERSION` and the ksymbol whitelist
+  path only; every UBSAN, KASAN and KFENCE setting is identical.
+- The UBSAN array-index panic Alfred sees in OrangeFox is stock behaviour, not ours:
+  his kernel ships `CONFIG_UBSAN=y`, `CONFIG_UBSAN_TRAP=y`, `CONFIG_UBSAN_BOUNDS`,
+  `CONFIG_UBSAN_ARRAY_BOUNDS`, `CONFIG_UBSAN_LOCAL_BOUNDS`, KASAN with HW tags,
+  KFENCE and `CONFIG_PANIC_ON_OOPS=y`. Any out-of-bounds index traps and panics on
+  stock too.
+- Struct layouts are identical between stock and our build. `tools/btf-structs.py`
+  reads BTF out of two images: 11652 structs in both, all identical, including
+  `module`, `net_device`, `task_struct`. Against the full patched build exactly one
+  differs, `task_struct`, by two members and not by size, which is the kABI patch.
+- Symbol crcs differ between the two builds for every struct-taking symbol and match
+  for every scalar-only one, because this kernel computes them from DWARF with
+  `CONFIG_GENDWARFKSYMS`. `stock-exports.txt` is the stock kernel's export table
+  rebuilt from the image (9165 symbols with crcs) and the run checks the committed
+  copy against the image it downloads.
+
+## What has not been proven
+
+**That a kernel we built boots.** Two attempts, both ending in a black screen:
+
+1. The full build flashed on the 25th: Android did not come up, he restored stock.
+2. Stage 0 through `fastboot boot` on the 26th: crash, black screen, restored stock.
+   He says it was not the usual OrangeFox UBSAN panic.
+
+The published stage 0 test image is wrapped on the **init_boot header** (OS_VERSION
+17.0.0, RAMDISK_SZ 2,921,396) with our kernel in it. init_boot never carries a kernel,
+so that shape is untested, and it is the first suspect.
+
+## The three candidates, in order
+
+1. The wrapper or `fastboot boot` itself. Untested header shape, a .5 ramdisk on a
+   phone whose init_boot is .4, no vbmeta of its own because magiskboot rebuilds the
+   footer, and no evidence that this bootloader supports `fastboot boot` at all.
+2. AVB. If this bootloader verifies a booted image, a repack with a rebuilt footer and
+   no stock signature cannot pass. That would explain a black screen with no log.
+3. Our kernel. Stage 0 is the phone's exact config, so this is the least likely of the
+   three, and the control below settles it.
+
+## The decisive next test
+
+`control-stock-kernel-20261226` is the stock kernel in the same wrapper: same header,
+same ramdisk, same everything, differing from the failed image in the kernel alone.
+
+    fastboot boot control-stock-kernel-20261226-boot.img
+
+- black screen: our kernel is innocent, stop bisecting, fix the wrapper or move to
+  flashing.
+- Android boots: our kernel is the difference, and `bisect-stage` is the right tool.
+
+## The ladder, if it comes to that
+
+`bisect-stage` holds one number and `stage-config.py` holds the groups: 0 nothing,
+1 namespaces, 2 SYSVIPC without the kABI patch, 3 the same with it, 4 DEVTMPFS,
+5 the netfilter set and MACVLAN, 6 the rest plus the KernelSU exports. A push that
+changes the file builds that stage. Only a stage that changes config or patches needs
+a compile; anything else repacks from the Image of the last good build.
+
+If `fastboot boot` is unusable, each stage becomes: back up the live boot partition,
+flash the inactive slot with the kernel-only image, `fastboot --set-active` to it,
+reboot, and switch back on failure. Rollback is always the stock image.
+
+## Published artifacts
+
+| release | what it is |
+| --- | --- |
+| `stage0-test-20261226` | stage 0 kernel + init_boot ramdisk, for `fastboot boot` (41c1d7cb) |
+| `control-stock-kernel-20261226` | stock kernel + the same ramdisk, the control (7414b0dc) |
+| `stage0-flash-20261226` | stage 0 kernel only, for `fastboot flash` (0ae322c6) |
+| `stock-boot-a17.0.5.0` | the stock boot.img, the way back (bef66515) |
+| `auxmod-ksu-20261226` | KSU module: ntsync + pstore/dmesg capture + bootloop guard |
+
+## The one thing worth doing regardless
+
+Install `auxmod-ksu-20261226`. It captures `/sys/fs/pstore` and dmesg into
+`/data/auxmod/boots/<timestamp>/` on every boot, five kept. Every panic after that
+leaves its log on the phone without anyone having to ask for it, which is what has
+cost the most time here.
