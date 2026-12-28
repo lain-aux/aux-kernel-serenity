@@ -26,6 +26,9 @@ on:
       - 'apply-config.py'
       - 'patches/**'
       - 'ksun/**'
+      # The build runs these, so a change to one of them has to build: a fix in a
+      # tool that no push rebuilt would sit in the tree unproven.
+      - 'tools/**'
   workflow_dispatch:
     inputs:
       gki_ref:
