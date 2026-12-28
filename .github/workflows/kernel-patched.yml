@@ -992,6 +992,20 @@ jobs:
           set -euo pipefail
           python3 "$KERNEL_REPO/tools/btf-kabi.py" "$WORK/stock/kernel" "$WORK/Image"
 
+      - name: Say whether the structs that moved are ones the modules reach
+        # The gate above refuses on any struct that differs, which is the right default
+        # and says nothing about which of them a vendor module actually touches. This
+        # walks the BTF prototype of every symbol the modules import and reports the
+        # ones that reach a moved struct: a moved struct nothing reaches cannot break a
+        # module, and one an imported symbol takes is exactly how a module ends up
+        # reading the wrong offsets once the crcs have been rewritten.
+        if: env.KERNEL_ONLY != 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 "$KERNEL_REPO/tools/kabi-reach.py" \
+            "$WORK/stock/kernel" "$WORK/Image" "$WORK/modules" "$WORK/kabi-reach.txt"
+
       - name: ABI check against Google's GKI definition, for the record
         # Informational only. The reference is Google's build with Google's defconfig,
         # which leaves SYSVIPC, IPC_NS and PID_NS off; the phone's kernel has them on,
@@ -1294,6 +1308,7 @@ jobs:
             work/stock-boot.sha256
             work/stock-boot.img
             work/crc-per-module.txt
+            work/kabi-reach.txt
             work/serenity-kernel-*.zip
 
       - name: Upload the repacked boot image
