@@ -927,6 +927,20 @@ jobs:
             echo "image_bytes: $(stat -c %s "$WORK/Image")"
           } >> "$WORK/run-info.txt"
 
+      - name: Compare the crcs the vendor modules carry with this build's own
+        # The loader compares these one symbol at a time, and the crc rewrite below
+        # makes that comparison pass by construction. This measures what it would have
+        # said without the rewrite: for every symbol a vendor module imports, is the
+        # crc this build computed the one the module carries? Equal means the type
+        # graph is the same in both kernels; different means the type changed and the
+        # rewrite would be hiding it. Diagnostic, so it never fails the run.
+        if: env.KERNEL_ONLY != 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          python3 "$KERNEL_REPO/tools/crc-per-module.py" \
+            "$SRC/Module.symvers" "$WORK/modules" "$WORK/crc-per-module.txt"
+
       - name: Install vmlinux-to-elf
         # crc-from-stock.py reconstructs an ELF out of the raw Image to read its
         # __ksymtab and kcrctab, and the runner does not ship the tool. It goes to
@@ -1273,6 +1287,7 @@ jobs:
             work/repack.log
             work/stock-boot.sha256
             work/stock-boot.img
+            work/crc-per-module.txt
             work/serenity-kernel-*.zip
 
       - name: Upload the repacked boot image
