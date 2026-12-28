@@ -29,8 +29,8 @@ on:
   workflow_dispatch:
     inputs:
       gki_ref:
-        description: GKI commit to build (must match the phone's kernel)
-        default: f8ee977e062b
+        description: GKI commit to build (the phone's own, or a point release of the same line)
+        default: 2faa19e87c55bf4d6fc90371a6355194e23dc45a
       gki_branch:
         description: Branch to fetch that commit from
         default: android17-6.18
@@ -66,14 +66,14 @@ jobs:
     env:
       GKI_REMOTE: ${{ inputs.gki_remote || 'https://android.googlesource.com/kernel/common' }}
       GKI_BRANCH: ${{ inputs.gki_branch || 'android17-6.18' }}
-      GKI_REF: ${{ inputs.gki_ref || 'f8ee977e062b' }}
+      GKI_REF: ${{ inputs.gki_ref || '2faa19e87c55bf4d6fc90371a6355194e23dc45a' }}
       FIRMWARE_URL: ${{ inputs.firmware_url || 'https://cdnorg.d.miui.com/A17.0.5.0.XGWMIXM/serenity_global-images-A17.0.5.0.XGWMIXM-user-20261124.0000.00-17.0-global-eb092845e7.tgz' }}
       BOOT_URL: ${{ inputs.boot_image_url || '' }}
       VENDOR_BOOT_URL: ${{ inputs.vendor_boot_url || '' }}
       KERNEL_ONLY: ${{ inputs.kernel_only == true && 'true' || 'false' }}
       ENABLE_NTSYNC: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_ntsync == false && 'false' || 'true' }}
       # The release string this build names itself, set in gki-fragment.conf.
-      EXPECTED_RELEASE: '6.18.21-android17-5-aux'
+      EXPECTED_RELEASE: '6.18.39-android17-5-aux'
       WORK: ${{ github.workspace }}/work
       SRC: ${{ github.workspace }}-src
       KERNEL_REPO: ${{ github.workspace }}
@@ -493,9 +493,22 @@ jobs:
               echo "suffix to reproduce: '$suffix'"
               ;;
             *)
-              echo "::error::the pinned commit is $tree_release but the phone runs $stock_release"
-              echo "A different release string means a different vermagic, and the phone's vendor modules would refuse to load. Pin gki_ref to the commit the phone's kernel was built from. Nothing was built." >&2
-              exit 1
+              # A point release inside one major.minor is the same KMI generation, and the
+              # release string is ours now, so what the phone's modules compare is the
+              # vermagic flags (checked below) and the struct layouts (the kABI gate), not
+              # this string. A different major.minor is a different kernel and still stops.
+              stock_mm=$(echo "$stock_release" | cut -d. -f1,2)
+              tree_mm=$(echo "$tree_release" | cut -d. -f1,2)
+              if [ "$stock_mm" = "$tree_mm" ]; then
+                echo "::warning::the tree is $tree_release, the phone runs $stock_release: a different point release of the same $stock_mm line"
+                echo "point_release_moved: phone $stock_release, tree $tree_release" >> "$WORK/run-info.txt"
+                suffix="${stock_release#"$stock_mm"}"
+                echo "suffix from the phone: '$suffix' (only used if the fragment does not name the release)"
+              else
+                echo "::error::the pinned commit is $tree_release but the phone runs $stock_release"
+                echo "A different major.minor is a different kernel, and the phone's vendor modules would refuse to load. Nothing was built." >&2
+                exit 1
+              fi
               ;;
           esac
           # The release string is gki-fragment.conf's business: CONFIG_LOCALVERSION there
