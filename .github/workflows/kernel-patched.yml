@@ -612,7 +612,7 @@ jobs:
           cd "$SRC"
           patch -p1 --batch --forward < "$patch_file" \
             || echo "::warning::patch exited non-zero; the checks below decide"
-          grep -q '__kabi_ignored_0' include/linux/sched.h \
+          grep -q '__kabi_reserved2' include/linux/sched.h \
             || { echo "::error::the kABI patch did not land in struct task_struct"; exit 1; }
           grep -q '// struct sysv_sem' include/linux/sched.h \
             || { echo "::error::the kABI patch did not move sysvsem out of its old place"; exit 1; }
