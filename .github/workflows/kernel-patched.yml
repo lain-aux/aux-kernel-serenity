@@ -57,6 +57,10 @@ on:
         description: Add CONFIG_NTSYNC (NT sync primitives for Wine and Proton in containers)
         type: boolean
         default: true
+      allow_abi_mismatch:
+        description: Produce the boot image even if the ABI gate fails, recording the verdict instead of stopping. A point release never passes the gate, so a dispatched run that means to ship one sets this.
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -121,11 +125,12 @@ jobs:
           echo "bisect stage: $stage"
           # The ABI gate compares this build against the phone's kernel, so a point
           # release can never pass it: Google changes layouts on purpose inside a line.
-          # A build that is meant to ship anyway says so in this file, and the gate's
-          # verdict is then recorded in run-info.txt instead of stopping the run.
-          if [ -s "$KERNEL_REPO/allow-abi-mismatch" ]; then
+          # A run that means to ship one anyway says so on the dispatch, and the gate's
+          # verdict is then recorded in run-info.txt instead of stopping the run. The
+          # default, and every run started by a push, is strict.
+          if [ "${{ inputs.allow_abi_mismatch }}" = "true" ]; then
             echo "ALLOW_ABI_MISMATCH=true" >> "$GITHUB_ENV"
-            echo "abi_gate_override: $(head -1 "$KERNEL_REPO/allow-abi-mismatch")" >> "$WORK/run-info.txt"
+            echo "abi_gate_override: allow_abi_mismatch set on this dispatch" >> "$WORK/run-info.txt"
             echo "ABI gate override on: an image is produced even if the gate fails"
           fi
 
