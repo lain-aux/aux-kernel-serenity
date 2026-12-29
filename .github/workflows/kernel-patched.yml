@@ -24,6 +24,7 @@ on:
       - 'kmi-check.py'
       - 'lpunpack.py'
       - 'apply-config.py'
+      - 'stage-config.py'
       - 'patches/**'
       - 'ksun/**'
       # The build runs these, so a change to one of them has to build: a fix in a
