@@ -610,6 +610,11 @@ jobs:
           fi
           patch_file="$KERNEL_REPO/patches/001.GKI-6.12-or-above-fix_sysvipc_kabi.patch"
           cd "$SRC"
+          # The patch spends ANDROID_KABI_RESERVE(2), (3) and (4). If a sublevel has
+          # already spent one of them, the patch would overlap a real field and the
+          # struct size would still match, so the ABI gate would call it a reviewed
+          # exception. Fail here instead of flashing it.
+          python3 "$KERNEL_REPO/tools/check-reserved-slots.py" include/linux/sched.h
           patch -p1 --batch --forward < "$patch_file" \
             || echo "::warning::patch exited non-zero; the checks below decide"
           grep -q '__kabi_reserved2' include/linux/sched.h \
