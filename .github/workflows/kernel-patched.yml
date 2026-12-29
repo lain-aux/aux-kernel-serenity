@@ -1003,7 +1003,7 @@ jobs:
         # tools/btf-kabi.py allows added members in task_struct only, requires its size to
         # stay, and requires every member that exists in both to keep its bit offset.
         if: env.KERNEL_ONLY != 'true'
-        continue-on-error: env.ALLOW_ABI_MISMATCH == 'true'
+        continue-on-error: ${{ env.ALLOW_ABI_MISMATCH == 'true' }}
         run: |
           set -euo pipefail
           python3 "$KERNEL_REPO/tools/btf-kabi.py" "$WORK/stock/kernel" "$WORK/Image"
