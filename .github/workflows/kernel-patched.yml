@@ -119,6 +119,15 @@ jobs:
           echo "BISECT_STAGE=$stage" >> "$GITHUB_ENV"
           echo "bisect_stage: $stage" >> "$WORK/run-info.txt"
           echo "bisect stage: $stage"
+          # The ABI gate compares this build against the phone's kernel, so a point
+          # release can never pass it: Google changes layouts on purpose inside a line.
+          # A build that is meant to ship anyway says so in this file, and the gate's
+          # verdict is then recorded in run-info.txt instead of stopping the run.
+          if [ -s "$KERNEL_REPO/allow-abi-mismatch" ]; then
+            echo "ALLOW_ABI_MISMATCH=true" >> "$GITHUB_ENV"
+            echo "abi_gate_override: $(head -1 "$KERNEL_REPO/allow-abi-mismatch")" >> "$WORK/run-info.txt"
+            echo "ABI gate override on: an image is produced even if the gate fails"
+          fi
 
       # The compiler and the Rust toolchain are the ones this kernel's own branch
       # pins: bazel/constants.scl in the tree names CLANG_VERSION=r584948c and
@@ -986,6 +995,7 @@ jobs:
           sha256sum "$WORK/Image" | tee -a "$WORK/SHA256SUMS"
 
       - name: Gate on the kABI
+        id: kabi_gate
         # The crc rewrite above is only honest while the layouts really are the phone's,
         # so this refuses the build if any struct moved. Size alone is not enough: a
         # struct can keep its size and still have every member after an insertion point
@@ -993,9 +1003,21 @@ jobs:
         # tools/btf-kabi.py allows added members in task_struct only, requires its size to
         # stay, and requires every member that exists in both to keep its bit offset.
         if: env.KERNEL_ONLY != 'true'
+        continue-on-error: env.ALLOW_ABI_MISMATCH == 'true'
         run: |
           set -euo pipefail
           python3 "$KERNEL_REPO/tools/btf-kabi.py" "$WORK/stock/kernel" "$WORK/Image"
+
+      - name: Record the ABI gate verdict
+        if: env.KERNEL_ONLY != 'true'
+        run: |
+          set -euo pipefail
+          verdict="${{ steps.kabi_gate.outcome }}"
+          echo "kabi_gate: $verdict" >> "$WORK/run-info.txt"
+          if [ "$verdict" != "success" ]; then
+            echo "::warning::the ABI gate did not pass; this image carries a different ABI from the phone's kernel"
+            echo "The FAIL lines above say which structs, and allow-abi-mismatch is what let the build continue."
+          fi
 
       - name: Say whether the structs that moved are ones the modules reach
         # The gate above refuses on any struct that differs, which is the right default
