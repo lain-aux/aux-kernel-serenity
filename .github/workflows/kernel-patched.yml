@@ -633,8 +633,8 @@ jobs:
           # of them in both shapes. The tool checks the same preconditions and edits
           # by structure.
           python3 "$KERNEL_REPO/tools/apply-sysvipc-kabi.py" include/linux/sched.h
-          grep -q '__kabi_reserved2' include/linux/sched.h \
-            || { echo "::error::the kABI patch did not land in struct task_struct"; exit 1; }
+          grep -qE '__kabi_ignored_0|__kabi_reserved2' include/linux/sched.h \
+            || { echo "::error::the kABI edit did not land in struct task_struct"; exit 1; }
           grep -q '// struct sysv_sem' include/linux/sched.h \
             || { echo "::error::the kABI patch did not move sysvsem out of its old place"; exit 1; }
           echo "kABI patch applied: SYSVIPC can be enabled without moving struct task_struct"
