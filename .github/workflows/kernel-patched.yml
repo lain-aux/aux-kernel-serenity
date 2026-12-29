@@ -33,7 +33,7 @@ on:
     inputs:
       gki_ref:
         description: GKI commit to build (the phone's own, or a point release of the same line)
-        default: 2faa19e87c55bf4d6fc90371a6355194e23dc45a
+        default: f8ee977e062be9419b5740ccc297b4f3e14124a3
       gki_branch:
         description: Branch to fetch that commit from
         default: android17-6.18
@@ -73,14 +73,14 @@ jobs:
     env:
       GKI_REMOTE: ${{ inputs.gki_remote || 'https://android.googlesource.com/kernel/common' }}
       GKI_BRANCH: ${{ inputs.gki_branch || 'android17-6.18' }}
-      GKI_REF: ${{ inputs.gki_ref || '2faa19e87c55bf4d6fc90371a6355194e23dc45a' }}
+      GKI_REF: ${{ inputs.gki_ref || 'f8ee977e062be9419b5740ccc297b4f3e14124a3' }}
       FIRMWARE_URL: ${{ inputs.firmware_url || 'https://cdnorg.d.miui.com/A17.0.5.0.XGWMIXM/serenity_global-images-A17.0.5.0.XGWMIXM-user-20261124.0000.00-17.0-global-eb092845e7.tgz' }}
       BOOT_URL: ${{ inputs.boot_image_url || '' }}
       VENDOR_BOOT_URL: ${{ inputs.vendor_boot_url || '' }}
       KERNEL_ONLY: ${{ inputs.kernel_only == true && 'true' || 'false' }}
       ENABLE_NTSYNC: ${{ github.event_name == 'workflow_dispatch' && inputs.enable_ntsync == false && 'false' || 'true' }}
       # The release string this build names itself, set in gki-fragment.conf.
-      EXPECTED_RELEASE: '6.18.39-android17-5-aux'
+      EXPECTED_RELEASE: '6.18.21-android17-5-aux'
       WORK: ${{ github.workspace }}/work
       SRC: ${{ github.workspace }}-src
       KERNEL_REPO: ${{ github.workspace }}
