@@ -126,8 +126,12 @@ nothing inside the tree uses them.
 
 ## The patches
 
-One patch is required for GKI 6.12 and newer and it is in `patches/`:
-`001.GKI-6.12-or-above-fix_sysvipc_kabi.patch`. The other patches the Droidspaces
+One change is required for GKI 6.12 and newer, and it is a tool rather than a patch
+file: `tools/apply-sysvipc-kabi.py` puts the two SYSVIPC fields into three of the
+Android kABI reserved slots in `struct task_struct`, which keeps the struct at the
+size the phone's kernel has. It is a tool because the reserved-slot block has four
+entries at 6.18.39 and eight at 6.18.21, so one context diff cannot fit both. The
+other patches the Droidspaces
 page names are for other kernels: the `below-kernel-6.12` variants are for 5.4 to
 6.6, `002` is 5.10 and older, the two `non-GKI` patches are for 3.18 to 4.19, and the
 systemd and raw-socket backports are for 4.9, 4.14, 4.19 and 5.4. None apply here.
