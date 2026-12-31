@@ -1002,6 +1002,31 @@ jobs:
           mv "$WORK/Image.crc" "$WORK/Image"
           sha256sum "$WORK/Image" | tee -a "$WORK/SHA256SUMS"
 
+      - name: Collect the modules this build made
+        # The Image carries the phone's symbol crcs so its own modules load. A module
+        # built here carries this tree's numbers instead, which the loader compares
+        # symbol by symbol and refuses on the first difference, so each one is fixed
+        # up to the same values before it is offered. Re-signing is not done: the
+        # kernel has MODULE_SIG without FORCE, so it loads and taints, which is fine
+        # for a module that exists to be tested by hand.
+        if: env.KERNEL_ONLY != 'true'
+        continue-on-error: true
+        run: |
+          set -euo pipefail
+          mkdir -p "$WORK/modules-out"
+          found=$(find "$SRC" -name '*.ko' | sort || true)
+          if [ -z "$found" ]; then
+            echo "no modules were built" | tee "$WORK/modules-out/README"
+            exit 0
+          fi
+          for ko in $found; do cp "$ko" "$WORK/modules-out/"; done
+          python3 "$KERNEL_REPO/tools/ko-fixup.py" --exports "$KERNEL_REPO/stock-exports.txt" \
+            --patch "$WORK"/modules-out/*.ko 2>&1 | tee "$WORK/modules-out/fixup.log"
+          for ko in "$WORK"/modules-out/*.ko; do
+            echo "module: $(basename "$ko") $(stat -c %s "$ko") bytes, crcs fixed up" >> "$WORK/run-info.txt"
+          done
+          ls -l "$WORK/modules-out"
+
       - name: Gate on the kABI
         id: kabi_gate
         # The crc rewrite above is only honest while the layouts really are the phone's,
@@ -1344,6 +1369,7 @@ jobs:
             work/stock-boot.img
             work/crc-per-module.txt
             work/kabi-reach.txt
+            work/modules-out/*
             work/serenity-kernel-*.zip
 
       - name: Upload the repacked boot image
