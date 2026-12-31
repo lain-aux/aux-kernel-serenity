@@ -201,3 +201,60 @@ kernel-only image has no ramdisk for `fastboot boot` to init from.
 shipped, so the ladder never did the bisecting it exists for: nothing above stage 0
 has been shown to be a necessary step, only that the whole set together boots. If a
 future option needs isolating, the ladder still works.
+
+## 31 December: how a module's crcs are made to match the phone
+
+**Why any of this is needed.** The phone's kernel has `CONFIG_GENDWARFKSYMS=y`, so a
+symbol's crc is a hash of the *build's own* DWARF, not a function of the config. Two
+builds of the same source with the same config compute different numbers, and the
+phone's vendor modules carry the numbers its own kernel was built with. A module built
+here therefore has to have its crcs replaced with the phone's before the loader will
+take it, whatever config it was built from. A config-identical rebuild does not help.
+
+**Both tables, not one.** The phone also has `CONFIG_EXTENDED_MODVERSIONS=y`, and
+`check_version()` in `kernel/module/version.c` reads a module's
+`__version_ext_crcs`/`__version_ext_names` sections and never looks at `__versions`
+whenever they exist. Every module we build has both. Patching `__versions` alone
+succeeds, reports "0 still differ", and changes nothing the loader reads. That is what
+refused vgem on 31 December:
+
+    vgem: disagrees about version of symbol module_layout
+
+`check_modstruct_version()` returns 0 on that, and `kernel/module/main.c` turns it into
+`-ENOEXEC`, which `insmod` prints as "Exec format error". `module_layout` was
+`0x60801db3` in `__versions` (patched) and `0x798c51c3` in `__version_ext_crcs`
+(untouched) in the same file.
+
+**How big the problem is.** In the build that produced vgem: 106 modules, all 106 needed
+at least one crc rewritten, 2,818 rewrites in total, `bluetooth.ko` alone 120 of its
+251. Separately, 67 of the 106 imported at least one symbol the phone does not export;
+no crc patch can fix those, so check exports first and crcs second.
+
+**Reading the phone's crcs out of an Image.** `vmlinux-to-elf` reconstructs kallsyms
+into an ELF. The `__ksymtab_<name>` entries must sit exactly 12 bytes apart in address
+order and number `(__stop___ksymtab - __start___ksymtab) / 12`; the crc for entry *i*
+is the u32 at `__start___kcrctab - _text + 4*i` in the raw Image. `tools/exports-from-image.py`
+and `tools/crc-from-stock.py` do exactly this and exit rather than guess when a stride
+or a count is off. So the method is: reconstruct, assert the table's shape, index the
+kcrctab.
+
+**How far to trust the result.** It needs kallsyms; with `CONFIG_KALLSYMS` off there is
+nothing to reconstruct and the vendor modules' own `__versions`/extended tables become
+the fallback, which covers only the symbols they import. Beyond that the shape checks
+are strict, and there are three independent confirmations: `module_layout` reads
+`0x60801db3` from the stage-6 Image, which is what `stock-exports.txt` says from the
+stock boot image; all 49 of vgem's imports agreed with the Image after patching; and
+the phone boots, which means init loaded 154 vendor modules, each of which compares
+every symbol it imports against that same table — a wrong entry anywhere it touches
+would have killed PID 1.
+
+**Which Image to read.** The one actually running, and identify it by `/proc/version`,
+not by `uname -r`: every build of this tree carries the same release string
+(`6.18.21-android17-5-aux`), so the version line's build user and date are what tell
+two builds apart. A `/proc/config.gz` that matches an Image's embedded config shows
+the same *config*, not the same build.
+
+**The rule that follows.** For any module meant to load on this phone: patch
+`__versions` *and* `__version_ext_crcs` from the running Image's kcrctab, verify both
+tables against that Image rather than against a stock list, and check the exports first
+because a symbol the phone does not export cannot be patched around.
