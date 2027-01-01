@@ -191,4 +191,40 @@ ui_print " " "vendor_boot was not backed up and not written: this zip never touc
 if [ "$after_release" ] && [ "$image_release" ] && [ "$after_release" != "$image_release" ]; then
   ui_print " " "WARNING: boot$SLOT now reports $after_release, not $image_release. Restore from $backup_root.";
 fi;
+## vgem ships with this kernel
+## The module directory in this zip is installed to /data/adb/modules_update/vgem-render,
+## which KernelSU promotes on the next boot, and its post-fs-data.sh loads vgem.ko once
+## surfaceflinger is up. A zip with no module directory turns an installed one off, so
+## flashing the plain kernel undoes it. See ship-modules.conf for why only vgem is here.
+install_vgem_module() {
+  local src="$AKHOME/module" dst=/data/adb/modules_update/vgem-render live=/data/adb/modules/vgem-render d;
+  if [ -f "$src/vgem.ko" ]; then
+    if [ ! -d /data/adb ] && ! mkdir -p /data/adb 2>/dev/null; then
+      mount /data 2>/dev/null || mount -o rw /data 2>/dev/null;
+    fi;
+    if [ ! -d /data/adb ]; then
+      ui_print " " "vgem: /data is not available, so the module was not installed. The kernel is flashed; install the module from the zip by hand.";
+      return 0;
+    fi;
+    rm -rf "$dst";
+    mkdir -p "$dst" || { ui_print " " "vgem: could not create $dst, so the module was not installed"; return 0; };
+    cp -af "$src/module.prop" "$src/post-fs-data.sh" "$src/vgem.ko" "$dst/" \
+      || { ui_print " " "vgem: copying the module failed, so it was not installed"; rm -rf "$dst"; return 0; };
+    chmod 0755 "$dst/post-fs-data.sh";
+    chmod 0644 "$dst/module.prop" "$dst/vgem.ko";
+    ui_print " " "vgem: staged in $dst, loads on the next boot once surfaceflinger is up";
+    ui_print " " "vgem: log and switch in /data/adb/vgem-render (touch stop to disable)";
+  else
+    for d in "$live" "$dst"; do
+      if [ -d "$d" ]; then
+        : > "$d/disable";
+        ui_print " " "vgem: this zip carries no module, so $d is disabled";
+      fi;
+    done;
+  fi;
+  return 0;
+}
+
+install_vgem_module;
+
 ## end boot install

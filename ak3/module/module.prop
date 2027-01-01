@@ -1,0 +1,6 @@
+id=vgem-render
+name=vgem render node
+version=v2.0
+versionCode=3
+author=lain-aux
+description=Ships inside the kernel zip. Loads vgem.ko once surfaceflinger is up so /dev/dri/renderD128 exists for zygone. Never loads before the display driver has registered card0, and disables itself if a load is not confirmed good.

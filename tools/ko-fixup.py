@@ -7,14 +7,25 @@ Checks, for each module:
 
   * its vermagic, which must be the exact string the stock kernel carries;
   * every symbol it imports, which the stock kernel must export;
-  * every entry in its __versions section, whose crc the loader compares with the
-    kernel's own before it will load the module.
+  * every entry in its __versions section, and every entry in its extended version
+    tables, whose crc the loader compares with the kernel's own before it will load
+    the module.
 
-`--patch` rewrites each __versions crc to the value the stock kernel has for that
-symbol, which is what modpost would have written had the module been built against
-the stock kernel itself. That is needed because a module built in another tree can
-carry a different crc for the same symbol even when the source and the config are
-the same, and the loader refuses the module on the difference alone.
+`--patch` rewrites each crc to the value the stock kernel has for that symbol, which
+is what modpost would have written had the module been built against the stock kernel
+itself. That is needed because a module built in another tree can carry a different
+crc for the same symbol even when the source and the config are the same, and the
+loader refuses the module on the difference alone.
+
+Both tables matter. CONFIG_GENDWARFKSYMS makes the crcs a hash of each build's own
+DWARF, and CONFIG_EXTENDED_MODVERSIONS makes the loader read __version_ext_crcs and
+ignore __versions whenever the module carries it. Patching __versions alone reports
+success and changes nothing the kernel reads; the symptom is
+
+    vgem: disagrees about version of symbol module_layout
+
+followed by "Exec format error", because check_modstruct_version() turns that into
+-ENOEXEC before any other symbol is looked at.
 
 Exit status is non-zero if anything cannot be satisfied.
 """
@@ -112,8 +123,39 @@ class Elf:
                 return out
         raise SystemExit(f"{self.path}: cannot work out the __versions entry size")
 
+    def versions_ext(self):
+        """[(index, crc, name, crc_file_offset)] from the extended tables.
+
+        With CONFIG_EXTENDED_MODVERSIONS the loader reads __version_ext_crcs and
+        __version_ext_names and never looks at __versions, so a module whose
+        __versions is correct can still be refused on module_layout. Both tables
+        have to carry the phone's crcs.
+        """
+        crcs = self.section("__version_ext_crcs")
+        names = self.section("__version_ext_names")
+        if not crcs or not names or crcs["size"] == 0:
+            return []
+        count = crcs["size"] // 4
+        blob = bytes(self.data[names["offset"]:names["offset"] + names["size"]])
+        out = []
+        pos = 0
+        for i in range(count):
+            end = blob.find(b"\0", pos)
+            if end < 0:
+                raise SystemExit(f"{self.path}: __version_ext_names runs out at entry {i}")
+            name = blob[pos:end].decode("ascii", "replace")
+            if not name:
+                raise SystemExit(f"{self.path}: empty name in __version_ext_names at entry {i}")
+            out.append((i, struct.unpack_from("<I", self.data, crcs["offset"] + 4 * i)[0],
+                        name, crcs["offset"] + 4 * i))
+            pos = end + 1
+        return out
+
     def write_crc(self, offset, crc):
         struct.pack_into("<Q", self.data, offset, crc)
+
+    def write_crc32(self, offset, crc):
+        struct.pack_into("<I", self.data, offset, crc)
 
 
 def main():
@@ -155,11 +197,15 @@ def main():
         versions = elf.versions()
         if not versions:
             print("   __versions: empty or absent, so the loader checks no crcs")
-        else:
-            differing = [(i, crc, name, off) for i, crc, name, off in versions
+        tables = [("__versions", versions, elf.write_crc)]
+        ext = elf.versions_ext()
+        if ext:
+            tables.append(("__version_ext_crcs", ext, elf.write_crc32))
+        for label, entries, write in tables:
+            differing = [(i, crc, name, off) for i, crc, name, off in entries
                          if exports.get(name) is not None and exports[name] != crc]
-            missing = [name for _i, _c, name, _o in versions if name not in exports]
-            print(f"   __versions: {len(versions)} entries, "
+            missing = [name for _i, _c, name, _o in entries if name not in exports]
+            print(f"   {label}: {len(entries)} entries, "
                   f"{len(differing)} crc differ from the stock kernel, "
                   f"{len(missing)} not exported by it")
             if missing:
@@ -170,12 +216,13 @@ def main():
                       + (" ..." if len(differing) > 8 else ""))
                 if args.patch:
                     for _i, _crc, name, off in differing:
-                        elf.write_crc(off, exports[name])
+                        write(off, exports[name])
                     open(path, "wb").write(elf.data)
-                    again = Elf(path).versions()
-                    left = [n for _i, c, n, _o in again
+                    again = Elf(path)
+                    now = again.versions_ext() if label == "__version_ext_crcs" else again.versions()
+                    left = [n for _i, c, n, _o in now
                             if exports.get(n) is not None and exports[n] != c]
-                    print(f"   patched {len(differing)} crcs to the stock kernel's values; "
+                    print(f"   patched {len(differing)} crcs in {label} to the stock kernel's values; "
                           f"{len(left)} still differ")
                     if left:
                         failures += 1

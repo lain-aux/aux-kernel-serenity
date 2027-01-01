@@ -62,6 +62,10 @@ on:
         description: Produce the boot image even if the ABI gate fails, recording the verdict instead of stopping. A point release never passes the gate, so a dispatched run that means to ship one sets this.
         type: boolean
         default: false
+      ship_modules:
+        description: Put the modules named in ship-modules.conf into the flash zip, which installs them as a KernelSU module. Off produces the same kernel with no module and disables an installed one.
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -1255,10 +1259,12 @@ jobs:
 
       - name: Build the AnyKernel3 flash zip
         # Only from an Image that passed every check above. The zip flashes the kernel
-        # into the running slot's boot partition and backs up boot, init_boot and
-        # vendor_boot to /sdcard before it writes anything; see ak3/anykernel.sh.
+        # into the running slot's boot partition, backs up boot and init_boot to /sdcard
+        # before it writes anything, and installs the modules named in
+        # ship-modules.conf as a KernelSU module; see ak3/anykernel.sh.
         env:
           AK3_REV: 41f04bdb4ee30a44e429c2c1131d5e8bb32b15f1
+          SHIP_MODULES_INPUT: ${{ inputs.ship_modules }}
         run: |
           set -euo pipefail
           cd "$WORK"
@@ -1272,6 +1278,33 @@ jobs:
           rm -rf ak3/.github
           cp "$KERNEL_REPO/ak3/anykernel.sh" ak3/anykernel.sh
           cp Image ak3/Image
+
+          # Modules named in ship-modules.conf ride inside the zip and are installed as
+          # a KernelSU module by anykernel.sh. The crc fixup above is what makes the
+          # loader accept them; a module named here that the build did not produce is
+          # an error, never a silently smaller zip.
+          ship_modules=true
+          [ "$SHIP_MODULES_INPUT" = "false" ] && ship_modules=false
+          ship=$(sed -e 's/#.*//' -e 's/[[:space:]]*$//' -e '/^$/d' "$KERNEL_REPO/ship-modules.conf")
+          if [ "$ship_modules" = "true" ] && [ "${KERNEL_ONLY:-false}" != "true" ] && [ -n "$ship" ]; then
+            mkdir -p ak3/module
+            cp "$KERNEL_REPO/ak3/module/module.prop" "$KERNEL_REPO/ak3/module/post-fs-data.sh" ak3/module/
+            chmod 0755 ak3/module/post-fs-data.sh
+            for m in $ship; do
+              [ -f "modules-out/$m" ] \
+                || { echo "::error::$m is named in ship-modules.conf but this build did not produce it"; exit 1; }
+              cp "modules-out/$m" "ak3/module/$m"
+              chmod 0644 "ak3/module/$m"
+              m_sum=$(sha256sum "modules-out/$m" | cut -d' ' -f1)
+              m_size=$(stat -c %s "modules-out/$m")
+              echo "module shipped: $m, $m_size bytes, sha256 $m_sum"
+              echo "anykernel_module: $m $m_size bytes sha256 $m_sum" >> "$WORK/run-info.txt"
+            done
+            echo "anykernel_modules: $(echo $ship | tr '\n' ' ')" >> "$WORK/run-info.txt"
+          else
+            echo "anykernel_modules: none (ship_modules=$ship_modules, kernel_only=${KERNEL_ONLY:-false})" >> "$WORK/run-info.txt"
+          fi
+
           release=$(strings Image | grep -m1 'Linux version' | sed 's/^Linux version //' | cut -d' ' -f1)
           [ "$release" ] || { echo "::error::cannot read a kernel release out of Image"; exit 1; }
           echo "$release" > ak3/kernel-release.txt
