@@ -258,3 +258,52 @@ the same *config*, not the same build.
 `__versions` *and* `__version_ext_crcs` from the running Image's kcrctab, verify both
 tables against that Image rather than against a stock list, and check the exports first
 because a symbol the phone does not export cannot be patched around.
+
+## 1 January: shipping vgem with the kernel
+
+Alfred's ask: "merge that working module with kernel". vgem stays a module - built in it
+registers card0 at device_initcall time, before init loads the vendor's `sprd_drm.ko`,
+and the display stack then finds a card0 with no modesetting, which is the logo hang.
+
+**Where the modules go.** `do.modules` stays 0. This boot image has no ramdisk (the
+AnyKernel3 script uses `split_boot` for exactly that reason) and the ramdisk lives in
+`init_boot` with KernelSU, so AK3's module install has nothing to write into. The 105
+modules the build makes are byproducts: the only module paths on this phone are
+`vendor_dlkm` (the vendor's partition, inside `super`) and `vendor_boot` (never
+touched), and installing all of them is not wanted. Tonight's build happens to collide
+with none of the 154 vendor module names, but that is an accident of the config, so the
+set to ship is named in a file, `ship-modules.conf`, not taken from whatever the build
+produced. vgem has an empty `depends=`, so it needs no depmod and is insmodded by
+absolute path.
+
+**Who loads it.** The kernel zip itself: after the kernel write and read-back,
+`ak3/anykernel.sh` drops `module.prop`, `post-fs-data.sh` and `vgem.ko` into
+`/data/adb/modules_update/vgem-render/`, which is where KernelSU expects a pending
+module and promotes on the next boot. One artifact carries both; no partition surgery,
+no AVB change, no SELinux work, and the guards that were proven on the phone stay.
+
+**The trigger is the safety property, not a timer.** The script must not insmod until
+surfaceflinger is running, because surfaceflinger cannot run before `sprd_drm` has
+registered card0. That ordering is a proof, not a hope, and it is what makes the logo
+hang unreachable this way. It has to fail closed: if surfaceflinger is not confirmed
+running, do nothing. The wait lives in one function so the compositor's requirements
+(env vars, a later moment) drop into a single place.
+
+**Recovery is out of scope by his choice.** His words: "I don't care about recovery, I
+can just reflash stock boot.img and everything back to be fine" - KSUN lives on
+`init_boot_a`, so a stock boot image restores the kernel and leaves root alone. So the
+A/B slot switch and the `/sdcard/ak3-backup` restore are not offered as steps. The
+backup stays because the zip already makes it and it costs nothing, and the module can
+still be disabled from the KSU app. What that leaves is the trigger above as the only
+guard, which is why it has to fail closed.
+
+**Not the whole story.** The container's desktop script sets `GSK_RENDERER=cairo`, which
+forces GTK4 onto its cairo renderer whatever Mesa does. That hides any acceleration
+from GTK apps and it belongs to the Distros agent's file, not here - but on a
+software-rendered node cairo is usually the faster choice anyway, so removing it is not
+automatically a win. mutter is unaffected: it composites with its own EGL/GL, not GSK.
+
+**Open, waiting on the phone:** `ls /dev/block/by-name` (is there a `system_dlkm`, the
+GKI-designed home for kernel-matching modules), `ls /vendor/lib/modules` (the names we
+must never collide with), and `dmesg | grep -E 'vgem|drm'` plus `ls -l /dev/dri` after a
+first auto-loaded boot, which proves the ordering and that card0 is still sprd's.
